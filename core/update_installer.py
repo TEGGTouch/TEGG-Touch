@@ -16,6 +16,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 
 from core.constants import APP_VERSION
+import threading
 from core.i18n import t
 from core.update_manifest import ReleaseInfo, open_update_url, validate_archive
 
@@ -171,7 +172,7 @@ Log "source dir: $Src"
 SetStatus "正在替换文件..."
 $RoboArgs = @(
     ('"' + $Src + '"'), ('"' + $InstallDir + '"'), "/E",
-    "/XD", "profiles", "settings", "logs",
+    "/XD", "profiles", "settings", "logs", "addons",
     "/XF", "config.json", "config.json.bak",
     "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
     "/R:2", "/W:2"
@@ -265,6 +266,26 @@ def download_release(release: ReleaseInfo, dest: str, on_progress=None, cancelle
 # ─────────────────────────────────────────────────────────────────────
 # UpdateInstaller — QThread 包装下载逻辑, 给 UpdateDialog 喂进度
 # ─────────────────────────────────────────────────────────────────────
+
+# One app update at a time: the startup update window and 设置 → 驱动和组件 can both download
+# a new version; two updaters replacing files at once could break the install folder.
+_update_lock = threading.Lock()
+
+
+def begin_update() -> bool:
+    """Claim the single app-update slot. False when another download / install is running."""
+    return _update_lock.acquire(blocking=False)
+
+
+def end_update():
+    """Release it after a failure (on success the app quits into the updater)."""
+    if _update_lock.locked():
+        _update_lock.release()
+
+
+def update_running() -> bool:
+    return _update_lock.locked()
+
 
 class UpdateInstaller(QThread):
     """后台线程下载新版 zip; 完成后调 apply_update() 触发 ps1 + 退出 app.

@@ -45,18 +45,34 @@ def start_update_flow(parent, release: ReleaseInfo) -> "UpdateDialog":
     parent._update_dialog = dlg  # 保活引用
 
     def _start_install(zip_url):
+        from core.update_installer import begin_update, end_update
+        if not begin_update():
+            from views.ui_components import ui_text
+            dlg.on_failed(ui_text('已经在「设置 → 驱动和组件」里下载更新了，请稍候。',
+                                  'An update is already downloading in Settings → Components.'))
+            return
         installer = UpdateInstaller(release, parent=parent)
         installer.progress.connect(dlg.on_progress)
 
         def _on_finished_ok(zip_path):
+            from core import telemetry
             dlg.on_applying()
             try:
+                telemetry.track('update', id='app', action='apply', result='started', target=release.version)
                 apply_update(zip_path)
             except Exception as e:
+                telemetry.track('update', id='app', action='apply', result='error', code=type(e).__name__)
+                end_update()
                 dlg.on_failed(t("update_msg.launch_failed", error=e))
 
+        def _on_failed(msg):
+            from core import telemetry
+            end_update()
+            telemetry.track('update', id='app', action='download', result='error')
+            dlg.on_failed(msg)
+
         installer.finished_ok.connect(_on_finished_ok)
-        installer.failed.connect(dlg.on_failed)
+        installer.failed.connect(_on_failed)
         installer.start()
         parent._update_installer = installer  # 保活引用
 

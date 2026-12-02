@@ -37,6 +37,8 @@ from views.hotkey_settings_dialog import HotkeySettingsDialog
 from views.virtual_keyboard import VirtualKeyboard
 from views.voice_settings_dialog import VoiceSettingsDialog
 from views.toast_widget import ToastWidget
+from views.ui_components import ui_text
+from core import telemetry
 from views.voice_hud_widget import VoiceHudWidget
 from scene.virtual_cursor_item import VirtualCursorItem
 from core.constants import BTN_TYPE_CENTER_BAND
@@ -64,6 +66,12 @@ class OverlayWindow(QGraphicsView):
         self._dlg_voice = None
         self._dlg_hotkey = None
         self._dlg_key_remap = None
+        self._dlg_gp_setup = None
+        self._dlg_gp_mapping = None
+        self._dlg_cam_setup = None
+        self._dlg_cam_addon = None
+        self._dlg_keyboard = None
+        self._dlg_zone_remap = None
 
         # ── 窗口属性 ──
         self.setWindowTitle(f"{t('app.title')} v{APP_VERSION}")
@@ -129,6 +137,8 @@ class OverlayWindow(QGraphicsView):
         self._edit_toolbar.voice_clicked.connect(self._open_voice_settings)
         self._edit_toolbar.keyboard_clicked.connect(self._toggle_soft_keyboard)
         self._edit_toolbar.key_remap_clicked.connect(self._open_key_remap)
+        self._edit_toolbar.my_keyboard_clicked.connect(self._open_keyboard_overview)
+        self._edit_toolbar.zone_remap_clicked.connect(self._open_zone_remap)
         self._edit_toolbar.run_clicked.connect(self.to_run)
         self._edit_toolbar.wheel_clicked.connect(self._on_toggle_wheel)
         self._edit_toolbar.opacity_changed.connect(self._on_opacity_changed)
@@ -138,6 +148,26 @@ class OverlayWindow(QGraphicsView):
         self._edit_toolbar.quit_clicked.connect(self.close)
         self._edit_toolbar.minimize_clicked.connect(self.minimize_to_taskbar)
         self._edit_toolbar.sim_mode_change_requested.connect(self._on_sim_mode_change_requested)
+        self._edit_toolbar.input_tab_changed.connect(self._on_input_tab_changed)
+        self._edit_toolbar.gamepad_assist_clicked.connect(self._on_gamepad_assist_clicked)
+        self._edit_toolbar.gyro_settings_clicked.connect(lambda: self._open_gamepad_mapping(gyro=True))
+        self._run_controller.gamepad_assist_message.connect(self._on_gamepad_assist_message)
+        self._edit_toolbar.camera_assist_clicked.connect(self._on_camera_assist_clicked)
+        self._run_controller.camera_assist_message.connect(self._on_camera_assist_message)
+        self._edit_toolbar.camera_mode_changed.connect(self._on_camera_mode_changed)
+        self._edit_toolbar.camera_mode_help_clicked.connect(self._open_camera_mode_help)
+        # 问题反馈 → 设置 → 问题反馈; 圆圈数字 = 有新回复的反馈条数 (启动后 8 秒查一次, 之后每 6 小时)
+        self._edit_toolbar.feedback_clicked.connect(lambda: self._open_hotkey_settings(page='feedback'))
+        self._edit_toolbar.ai_clicked.connect(lambda: self._open_hotkey_settings(page='ai'))
+        self._feedback_timer = QTimer(self)
+        self._feedback_timer.timeout.connect(self._check_feedback_replies)
+        self._feedback_timer.start(6 * 3600 * 1000)
+        QTimer.singleShot(8000, self._check_feedback_replies)
+        # 使用统计: 这次运行用到了哪些输入方式
+        self._run_inputs = set()
+        self._run_controller.key_remap_state_changed.connect(lambda on: self._run_inputs.add('keyboard') if on else None)
+        self._run_controller.gamepad_assist_state_changed.connect(lambda on: self._run_inputs.add('gamepad') if on else None)
+        self._run_controller.camera_assist_state_changed.connect(lambda on: self._run_inputs.add('camera') if on else None)
         self._edit_toolbar.add_gp_button_clicked.connect(self._on_add_gp_button)
         self._edit_toolbar.add_gp_stick_clicked.connect(self._on_add_gp_stick)
         self._edit_toolbar.gp_wheel_toggle_clicked.connect(self._on_gp_wheel_toggle)
@@ -150,6 +180,11 @@ class OverlayWindow(QGraphicsView):
         self._run_toolbar.soft_keyboard_clicked.connect(self._toggle_soft_keyboard)
         self._run_toolbar.pt_clicked.connect(self._on_pt_clicked)
         self._run_toolbar.collapse_clicked.connect(self._toggle_collapse_run_toolbar)
+        self._run_toolbar.key_remap_clicked.connect(self._toggle_key_remap_from_toolbar)
+        # 第一行状态: 键盘辅助 (F2 / 启动 / 切方案) 与手柄辅助 (启动成功 / 停止) 变化时刷新
+        self._run_controller.key_remap_state_changed.connect(lambda _on: self._sync_run_status())
+        self._run_controller.gamepad_assist_state_changed.connect(lambda _on: self._sync_run_status())
+        self._run_controller.camera_assist_state_changed.connect(lambda _on: self._sync_run_status())
 
         # 悬浮球 (运行时呼出, 左键切工具栏 / 右键切按键 / 中键停止)
         self._collapsed_bubble = CollapsedBubble(parent=self)
@@ -231,6 +266,15 @@ class OverlayWindow(QGraphicsView):
         self._gamepad_install_seen = bool(_hk.get('gamepad_install_seen', False))
         self._sim_mode = self._resolve_sim_mode_from_profile(_hk)
         self._edit_toolbar.set_sim_mode(self._sim_mode)
+        # 编辑工具栏输入形态标签: 全局记住上次选择 (仅界面归类, 不影响运行)
+        self._edit_toolbar.set_input_tab(_hk.get('toolbar_input_tab', 'mouse'))
+        if _hk.get('toolbar_input_tab') == 'camera':          # 上次停在摄像头辅助: 启动后稍等再预先准备
+            from engine.camera_prewarm import prewarm
+            QTimer.singleShot(4000, prewarm)
+        # 手柄辅助输入: 上次异常退出时仍隐藏着的真手柄, 启动时先还原
+        self._recover_hidden_controllers()
+        self._refresh_gamepad_assist_state()
+        self._refresh_camera_assist_state()
         # ── 外观 (wheel_style + cursor_styles) per-profile, 启动同时按 profile 配置应用 ──
         self._resolve_appearance_from_profile(_hk)
         self._apply_appearance_to_items()
@@ -330,6 +374,14 @@ class OverlayWindow(QGraphicsView):
         self._pt_manager.set_mode(PT_ON)
         install_wheel_hook()
         self._run_controller.start()
+        self._sync_run_status()
+        self._run_inputs = {'mouse'}
+        for flag, name in ((self._run_controller.key_remap_active, 'keyboard'),
+                           (self._run_controller.gamepad_assist_active, 'gamepad'),
+                           (self._run_controller.camera_assist_active, 'camera')):
+            if flag:
+                self._run_inputs.add(name)
+        telemetry.run_started()
 
         self._edit_toolbar.hide()
         # 恢复运行工具栏保存的位置
@@ -355,6 +407,7 @@ class OverlayWindow(QGraphicsView):
                 }
                 self._run_controller._start_voice(voice_config)
                 self._voice_active = True
+                self._run_inputs.add('voice')
                 self._run_toolbar.update_voice_state(True)
             else:
                 self._toast.show_toast(t("voice_dialog.mic_not_found"))
@@ -390,6 +443,9 @@ class OverlayWindow(QGraphicsView):
         """切换到编辑模式"""
         self._pointer_controller.cancel()
         self._current_mode = 'edit'
+        if getattr(self, '_voice_active', False):
+            self._run_inputs.add('voice')
+        telemetry.run_stopped(getattr(self, '_run_inputs', ()))
         self._run_controller.stop()
         uninstall_wheel_hook()
         self._pt_manager.set_mode(PT_OFF)
@@ -476,6 +532,235 @@ class OverlayWindow(QGraphicsView):
             cfg['bubble_x'] = x
             cfg['bubble_y'] = y
             self._scene.save_config()
+
+    def _on_input_tab_changed(self, tab: str):
+        from core.config_manager import save_hotkeys
+        save_hotkeys({'toolbar_input_tab': tab})
+        if tab == 'gamepad':
+            self._refresh_gamepad_assist_state()
+        elif tab == 'camera':
+            self._refresh_camera_assist_state()
+            from engine.camera_prewarm import prewarm
+            prewarm()                     # 模型和图标先准备好, 打开摄像头设置时就是齐全的
+
+    # ── 手柄辅助输入 ──
+
+    def _recover_hidden_controllers(self):
+        try:
+            from core import hidhide
+            if hidhide.recover_if_needed():
+                QTimer.singleShot(1200, lambda: self._toast.show_toast(
+                    ui_text('已恢复上次未还原的手柄', 'Controllers left hidden last time were restored')))
+        except Exception:
+            logger.exception("HidHide recovery failed")
+
+    def _gamepad_mapping_config(self) -> dict:
+        from engine.gamepad_mapper import normalize_config
+        cfg = self._scene.get_config() or {}
+        return normalize_config(cfg.get('gamepad_mapping'))
+
+    def _refresh_gamepad_assist_state(self):
+        try:
+            from core import gamepad_assist
+            state = gamepad_assist.overall(gamepad_assist.driver_status())
+        except Exception:
+            logger.exception("Gamepad Assist status check failed")
+            state = 'missing'
+        self._edit_toolbar.set_gamepad_assist_state(state, self._gamepad_mapping_config()['enabled'])
+        return state
+
+    def _on_gamepad_assist_clicked(self, state: str):
+        if state == 'ready':
+            self._open_gamepad_mapping()
+            return
+        if state == 'reboot':
+            from core import gamepad_install
+            gamepad_install.invalidate_status_cache()
+            if self._refresh_gamepad_assist_state() == 'ready':
+                self._toast.show_toast(ui_text('驱动已生效，可以设置手柄映射了', 'Drivers are ready; you can map your controllers now'))
+                return
+        self._open_gamepad_setup()
+
+    def _open_gamepad_setup(self):
+        telemetry.feature('gamepad.setup')
+        if self._dlg_gp_setup and self._dlg_gp_setup.isVisible():
+            self._dlg_gp_setup.raise_()
+            return
+        from views.gamepad_assist_setup_dialog import GamepadAssistSetupDialog
+        dialog = GamepadAssistSetupDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_gp_setup'))
+        dialog.status_changed.connect(lambda _state: self._refresh_gamepad_assist_state())
+        self._dlg_gp_setup = dialog
+        dialog.show()
+
+    def _open_gamepad_mapping(self, gyro: bool = False):
+        """手柄设置 / 陀螺仪设置: 同一份 gamepad_mapping, 同一时间只开一个, 避免互相覆盖。"""
+        telemetry.feature('gamepad.gyro' if gyro else 'gamepad.mapping')
+        from views.gamepad_mapping_dialog import GamepadMappingDialog
+        from views.gyro_dialog import GyroSettingsDialog
+        cls = GyroSettingsDialog if gyro else GamepadMappingDialog
+        current = self._dlg_gp_mapping
+        if current and current.isVisible():
+            if type(current) is cls:
+                current.raise_()
+                return
+            current.reject()
+        from engine.gamepad_engine import GamepadEngine
+        engine = GamepadEngine._instance
+        virtual_key = engine.probe_virtual_key() if engine is not None else None
+        cfg = self._scene.get_config() or {}
+        dialog = cls(self._gamepad_mapping_config(), self,
+                     xmacros=cfg.get('xmacros', []), virtual_key=virtual_key)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_gp_mapping'))
+        dialog.saved.connect(self._on_gamepad_mapping_saved)
+        self._dlg_gp_mapping = dialog
+        dialog.show()
+
+    def _on_gamepad_mapping_saved(self, mapping: dict):
+        cfg = self._scene.get_config()
+        if cfg is None:
+            return
+        cfg['gamepad_mapping'] = mapping
+        self._scene.save_config()
+        self._refresh_gamepad_assist_state()
+        logger.info("Gamepad mapping saved: enabled=%s, %d controller(s)",
+                    mapping.get('enabled'), len(mapping.get('controllers', {})))
+
+    def _sync_run_status(self):
+        """运行工具栏第一行: 键盘辅助 (模式 + 是否生效) / 手柄辅助 (是否在工作)。"""
+        cfg = self._scene.get_config() or {}
+        mode = 'zone' if cfg.get('key_remap_mode') == 'zone' else 'single'
+        self._run_toolbar.update_key_remap_state(self._run_controller.key_remap_active, mode)
+        self._run_toolbar.update_gamepad_assist_state(self._run_controller.gamepad_assist_active)
+        self._run_toolbar.update_camera_assist_state(self._run_controller.camera_assist_active)
+
+    def _toggle_key_remap_from_toolbar(self):
+        """运行工具栏「键盘辅助 [F2]」: 与 F2 快捷键相同; 方案里没有映射时给个提示。"""
+        from core import keyboard_hook
+        if not keyboard_hook.has_remaps():
+            self._toast.show_toast(ui_text('当前方案还没有设置键盘辅助（单键 / 区域映射）',
+                                           'This profile has no Keyboard Assist mapping yet'))
+            return
+        self._run_controller.toggle_key_remap()
+
+    def _on_gamepad_assist_message(self, reason: str):
+        text = {
+            'drivers': ui_text('手柄辅助输入需要先安装驱动，本次运行未启用',
+                               'Gamepad Assist needs its drivers; it is off for this run'),
+            'failed': ui_text('手柄辅助输入未能启动，真手柄保持原样',
+                              'Gamepad Assist could not start; your controllers are unchanged'),
+            'replug': ui_text('真手柄已隐藏。如果游戏是在进入运行模式之前打开的，\n'
+                              '请重新插拔手柄（蓝牙手柄关机再开）或重启游戏，否则摇杆会重复输入',
+                              'Controllers are hidden. If the game was opened before run mode,\n'
+                              're-plug the controller (or switch a wireless one off and on) or '
+                              'restart the game, otherwise the stick acts twice'),
+        }.get(reason)
+        if text:
+            # 重新插拔的提示较长, 多留几秒
+            self._toast.show_toast(text, 5000 if reason == 'replug' else 1500)
+
+    # ── 摄像头辅助 ──
+
+    def _camera_assist_config(self) -> dict:
+        from engine.camera_mapper import normalize_config
+        cfg = self._scene.get_config() or {}
+        return normalize_config(cfg.get('camera_assist'))
+
+    def _refresh_camera_assist_state(self):
+        try:
+            from core import addons
+            state = addons.status('video-assist')
+        except Exception:
+            logger.exception("Camera Assist status check failed")
+            state = 'missing'
+        camera = self._camera_assist_config()
+        self._edit_toolbar.set_camera_assist_state(state, camera['enabled'])
+        self._edit_toolbar.set_camera_mode(camera['mode'])
+        return state
+
+    def _on_camera_mode_changed(self, mode: str):
+        """工具栏「一直响应 | 复合操作」: 写进当前方案的 camera_assist.mode。"""
+        cfg = self._scene.get_config()
+        if cfg is None:
+            return
+        camera = dict(cfg.get('camera_assist') or {})
+        camera['mode'] = mode
+        cfg['camera_assist'] = camera
+        self._scene.save_config()
+        telemetry.feature(f'camera.mode.{mode}')
+        logger.info("Camera Assist mode: %s", mode)
+
+    def _open_camera_mode_help(self):
+        from views.camera_mode_help import CameraModeHelp
+        CameraModeHelp(self).show()
+
+    def _on_camera_assist_clicked(self, state: str):
+        if self._refresh_camera_assist_state() == 'ready':
+            self._open_camera_setup()
+        else:
+            self._open_camera_addon()
+
+    def _open_camera_addon(self):
+        """下载 / 更新摄像头辅助组件 (补充包)。"""
+        telemetry.feature('camera.addon')
+        if self._dlg_cam_addon and self._dlg_cam_addon.isVisible():
+            self._dlg_cam_addon.raise_()
+            return
+        from views.camera_addon_dialog import CameraAddonDialog
+        dialog = CameraAddonDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_cam_addon'))
+        dialog.installed.connect(self._on_camera_addon_installed)
+        self._dlg_cam_addon = dialog
+        dialog.show()
+
+    def _on_camera_addon_installed(self):
+        if self._refresh_camera_assist_state() == 'ready':
+            self._open_camera_setup()
+
+    def _open_camera_setup(self):
+        telemetry.feature('camera.setup')
+        if self._dlg_cam_setup and self._dlg_cam_setup.isVisible():
+            self._dlg_cam_setup.raise_()
+            return
+        from views.camera_assist_dialog import CameraAssistDialog
+        cfg = self._scene.get_config() or {}
+        dialog = CameraAssistDialog(self._camera_assist_config(), self, xmacros=cfg.get('xmacros', []))
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_cam_setup'))
+        dialog.saved.connect(self._on_camera_assist_saved)
+        dialog.manage_requested.connect(lambda: self._open_hotkey_settings(components=True))
+        self._dlg_cam_setup = dialog
+        dialog.show()
+
+    def _on_camera_assist_saved(self, settings: dict):
+        cfg = self._scene.get_config()
+        if cfg is None:
+            return
+        # 模式由工具栏开关管: 弹窗打开期间若切换过, 保留方案里当前的值
+        settings = dict(settings)
+        settings['mode'] = (cfg.get('camera_assist') or {}).get('mode', settings.get('mode', 'combo'))
+        cfg['camera_assist'] = settings
+        self._scene.save_config()
+        self._refresh_camera_assist_state()
+        logger.info("Camera Assist saved: enabled=%s, left=%s, right=%s", settings.get('enabled'),
+                    settings.get('hands', {}).get('left', {}).get('role'),
+                    settings.get('hands', {}).get('right', {}).get('role'))
+
+    def _on_camera_assist_message(self, reason: str):
+        text = {
+            'addon': ui_text('摄像头辅助需要先下载组件，本次运行未启用',
+                             'Camera Assist needs its component; it is off for this run'),
+            'camera': ui_text('摄像头打不开（可能被别的程序占用），摄像头辅助本次未启用',
+                              'The camera could not be opened (maybe another app uses it); Camera Assist is off'),
+            'camera-error': ui_text('摄像头出错，摄像头辅助可能已停止工作',
+                                    'Camera error; Camera Assist may have stopped working'),
+            'failed': ui_text('摄像头辅助未能启动', 'Camera Assist could not start'),
+        }.get(reason)
+        if text:
+            self._toast.show_toast(text)
 
     def _persist_view_state(self, key: str, value):
         """持久化单个运行时界面状态 (折叠/工具栏隐/按键隐) 到当前 profile。"""
@@ -602,6 +887,7 @@ class OverlayWindow(QGraphicsView):
             }
             self._run_controller._start_voice(voice_config)
             self._voice_active = True
+            self._run_inputs.add('voice')
             self._run_toolbar.update_voice_state(True)
             from core.focus_debug import format_foreground
             logger.info("Voice ON | %d commands | %s",
@@ -949,6 +1235,7 @@ class OverlayWindow(QGraphicsView):
     def _open_button_editor(self, item):
         """打开按钮编辑弹窗 — 按 btn_type 派发: 回中带 / 摇杆 / 方向盘 / 其他 (kb + gp_btn)
         防重复: 每个 item 已有未关闭的编辑弹窗 → 直接 raise 不新建"""
+        telemetry.feature('button.editor')
         # 重复打开保护 (双击多次/事件 race 都会触发)
         existing = getattr(item, '_editor_dialog', None)
         if existing is not None:
@@ -1086,6 +1373,7 @@ class OverlayWindow(QGraphicsView):
 
     def _open_profile_manager(self):
         """打开方案管理弹窗"""
+        telemetry.feature('profiles')
         if self._dlg_profile and self._dlg_profile.isVisible():
             self._dlg_profile.raise_()
             self._dlg_profile.activateWindow()
@@ -1166,6 +1454,8 @@ class OverlayWindow(QGraphicsView):
         self._apply_item_opacity(saved_opacity)
         self._edit_toolbar.set_opacity(saved_opacity)
         self._edit_toolbar.set_profile_name(name)
+        self._refresh_gamepad_assist_state()
+        self._refresh_camera_assist_state()
         self._run_toolbar.set_profile_name(name)
         # 同步轮盘按钮状态到工具栏
         self._edit_toolbar.set_wheel_state(self._scene.wheel_visible)
@@ -1228,6 +1518,7 @@ class OverlayWindow(QGraphicsView):
             # Keep the current running controls; refresh commands for the destination.
             voice_config = dict(cfg, voice_enabled=bool(self._voice_active and cfg.get('voice_commands')))
             self._run_controller.finish_profile_switch(voice_config)
+            self._sync_run_status()
             self._voice_active = bool(self._run_controller._voice_engine)
             self._run_toolbar.update_voice_state(self._voice_active)
             self._run_toolbar.update_buttons_visibility(self._buttons_hidden)
@@ -1237,6 +1528,7 @@ class OverlayWindow(QGraphicsView):
 
     def _open_voice_settings(self):
         """打开语音指令设置弹窗"""
+        telemetry.feature('voice.settings')
         if self._dlg_voice and self._dlg_voice.isVisible():
             self._dlg_voice.raise_()
             self._dlg_voice.activateWindow()
@@ -1274,11 +1566,14 @@ class OverlayWindow(QGraphicsView):
             self._scene.save_config()
             logger.info("Voice settings saved: %d commands", len(result.get('voice_commands', [])))
 
-    def _open_key_remap(self):
-        """打开键盘映射弹窗 (per-profile)"""
+    def _open_key_remap(self, focus_key=None):
+        """打开键盘映射弹窗 (per-profile); focus_key: 从「我的键盘」点进来的键"""
+        telemetry.feature('keyboard.remap')
         if self._dlg_key_remap and self._dlg_key_remap.isVisible():
             self._dlg_key_remap.raise_()
             self._dlg_key_remap.activateWindow()
+            if isinstance(focus_key, str):
+                self._dlg_key_remap.focus_key(focus_key)
             return
         from views.key_remap_dialog import KeyRemapDialog
         config = self._scene.get_config() or {}
@@ -1289,6 +1584,7 @@ class OverlayWindow(QGraphicsView):
             xmacros=config.get('xmacros', []),
             apps=config.get('apps', []),
             recenter_targets=self._scene.list_recenter_targets(),
+            active=config.get('key_remap_mode', 'single') != 'zone',
         )
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_key_remap'))
@@ -1297,6 +1593,91 @@ class OverlayWindow(QGraphicsView):
         dialog.settings_saved.connect(self._on_key_remap_saved)
         self._dlg_key_remap = dialog
         dialog.show()
+        if isinstance(focus_key, str):
+            dialog.focus_key(focus_key)
+
+    def _keyboard_overview_args(self):
+        config = self._scene.get_config() or {}
+        from core.config_manager import load_hotkeys
+        reserved = {str(v).strip().lower() for v in (load_hotkeys() or {}).values()
+                    if isinstance(v, str) and v.strip()}
+        # 启用由「我的键盘」的模式决定, 不再有单独开关 (运行时 F2 仍可临时关闭)
+        return config.get('key_remaps', []), True, reserved
+
+    def _refresh_keyboard_overview(self):
+        if self._dlg_keyboard and self._dlg_keyboard.isVisible():
+            config = self._scene.get_config() or {}
+            remaps, enabled, reserved = self._keyboard_overview_args()
+            self._dlg_keyboard.set_data(remaps, enabled, reserved, config.get('key_zones', []),
+                                        config.get('key_remap_mode', 'single'))
+
+    def _open_zone_remap(self):
+        """键盘辅助输入 → 区域映射 (与单键映射同款弹窗, 多键为源, 固定按住)"""
+        telemetry.feature('keyboard.zones')
+        if self._dlg_zone_remap and self._dlg_zone_remap.isVisible():
+            self._dlg_zone_remap.raise_()
+            self._dlg_zone_remap.activateWindow()
+            return
+        from views.zone_remap_dialog import ZoneRemapDialog
+        config = self._scene.get_config() or {}
+        _remaps, _enabled, reserved = self._keyboard_overview_args()
+        dialog = ZoneRemapDialog(
+            zones=config.get('key_zones', []), parent=self,
+            xmacros=config.get('xmacros', []), apps=config.get('apps', []),
+            recenter_targets=self._scene.list_recenter_targets(),
+            active=config.get('key_remap_mode', 'single') == 'zone', reserved=reserved)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_zone_remap'))
+        dialog.xmacros_changed.connect(self._on_xmacros_changed)
+        dialog.apps_changed.connect(self._on_apps_changed)
+        dialog.settings_saved.connect(self._on_zone_remap_saved)
+        self._dlg_zone_remap = dialog
+        dialog.show()
+
+    def _on_zone_remap_saved(self):
+        dialog = self.sender()
+        if not (dialog and hasattr(dialog, 'get_result')):
+            return
+        self._on_key_zones_changed(dialog.get_result().get('key_zones', []))
+        self._refresh_keyboard_overview()
+
+    def _open_keyboard_overview(self):
+        """键盘辅助输入 →「我的键盘」: 物理键盘总览, 标出运行时会改变的键"""
+        telemetry.feature('keyboard.overview')
+        if self._dlg_keyboard and self._dlg_keyboard.isVisible():
+            self._dlg_keyboard.raise_()
+            return
+        from views.keyboard_overview_dialog import KeyboardOverviewDialog
+        remaps, enabled, reserved = self._keyboard_overview_args()
+        config = self._scene.get_config() or {}
+        dialog = KeyboardOverviewDialog(remaps, enabled, reserved, parent=self,
+                                        zones=config.get('key_zones', []),
+                                        mode=config.get('key_remap_mode', 'single'),
+                                        xmacros=config.get('xmacros', []))
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_keyboard'))
+        dialog.key_clicked.connect(lambda name: self._open_key_remap(focus_key=name))
+        dialog.open_remap.connect(lambda: self._open_key_remap())
+        dialog.open_zone_remap.connect(self._open_zone_remap)
+        dialog.mode_changed.connect(self._on_key_remap_mode_changed)
+        dialog.zones_changed.connect(self._on_key_zones_changed)
+        self._dlg_keyboard = dialog
+        dialog.show()
+
+    def _on_key_remap_mode_changed(self, mode: str):
+        """我的键盘: 单键映射 / 区域映射 二选一, 按方案立即保存"""
+        config = self._scene.get_config()
+        if config is not None:
+            config['key_remap_mode'] = mode
+            self._scene.save_config()
+        logger.info("Key remap mode: %s", mode)
+
+    def _on_key_zones_changed(self, zones: list):
+        config = self._scene.get_config()
+        if config is not None:
+            config['key_zones'] = zones
+            self._scene.save_config()
+        logger.info("Key zones saved: %d zone(s)", len(zones))
 
     def _on_key_remap_saved(self):
         """键盘映射保存 → 写入当前 profile"""
@@ -1307,17 +1688,24 @@ class OverlayWindow(QGraphicsView):
         config = self._scene.get_config()
         if config is not None:
             config['key_remaps'] = result.get('key_remaps', [])
-            config['key_remap_enabled'] = result.get('key_remap_enabled', True)
+            config['key_remap_enabled'] = True
         self._scene.save_config()
         logger.info("Key remaps saved: %d entries", len(result.get('key_remaps', [])))
+        self._refresh_keyboard_overview()
 
-    def _open_hotkey_settings(self):
-        """打开快捷键设置弹窗"""
+    def _open_hotkey_settings(self, components=False, page=None):
+        """打开设置弹窗; components=True 时直接到「驱动和组件」页, page='feedback' | 'privacy' 到对应页"""
+        if components:
+            page = 'components'
+        telemetry.feature(f'settings.{page or "open"}')
         if self._dlg_hotkey and self._dlg_hotkey.isVisible():
+            if page:
+                self._dlg_hotkey.open_page(page)
             self._dlg_hotkey.raise_()
             self._dlg_hotkey.activateWindow()
             return
         dialog = HotkeySettingsDialog(self)
+        dialog.feedback_unread_changed.connect(self._edit_toolbar.set_feedback_unread)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_hotkey'))
         dialog.settings_saved.connect(self._on_settings_saved)
@@ -1325,7 +1713,25 @@ class OverlayWindow(QGraphicsView):
         dialog.language_changed.connect(self._on_language_changed)
         dialog.restart_requested.connect(self._restart_app)
         self._dlg_hotkey = dialog
+        if page:
+            dialog.open_page(page)
         dialog.show()
+
+    def _check_feedback_replies(self):
+        """后台查「有新回复的反馈条数」, 更新工具栏「问题反馈」的圆圈数字 (没发过反馈就不联网)。"""
+        from core import feedback
+        if not feedback.has_device():
+            return
+        from views.components_page import _Task
+        from PyQt6 import sip
+        toolbar = self._edit_toolbar
+
+        def done(count, error):
+            if not error and not sip.isdeleted(toolbar):
+                toolbar.set_feedback_unread(count or 0)
+        task = _Task(lambda _p: feedback.unread_count())
+        task.done.connect(done)
+        task.start()
 
     def _on_settings_saved(self):
         """设置保存后: 热键读 hotkeys; 外观 (cursor + wheel_style) 从 hotkeys 拿了写回 active profile"""
@@ -1523,11 +1929,18 @@ class OverlayWindow(QGraphicsView):
         self._dlg_voice = None
         self._dlg_hotkey = None
         self._dlg_key_remap = None
+        self._dlg_gp_setup = None
+        self._dlg_gp_mapping = None
+        self._dlg_cam_setup = None
+        self._dlg_cam_addon = None
+        self._dlg_keyboard = None
+        self._dlg_zone_remap = None
         self._edit_toolbar.close()
         self._run_toolbar.close()
         self._virtual_keyboard.close()
         self._toast.close()
         self._virtual_cursor.stop_tracking()
+        telemetry.shutdown()
         event.accept()
         QApplication.quit()
 

@@ -353,6 +353,12 @@ def mouse_release(button: str):
     _mouse_event(up_flag, 0, 0, mouse_data, INJECT_MAGIC)
 
 
+def mouse_move(dx: int, dy: int):
+    """相对移动鼠标指针 (像素, 可为负)。手柄辅助输入的「鼠标指针」摇杆模式使用。"""
+    if dx or dy:
+        _mouse_event(MOUSEEVENTF_MOVE, int(dx) & 0xFFFFFFFF, int(dy) & 0xFFFFFFFF, 0, INJECT_MAGIC)
+
+
 def mouse_wheel(direction: str):
     """模拟鼠标滚轮。direction: 'up' 或 'down'"""
     delta = WHEEL_DELTA if direction.lower() == 'up' else -WHEEL_DELTA

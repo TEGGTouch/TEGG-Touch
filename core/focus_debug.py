@@ -71,6 +71,19 @@ def get_foreground_info():
         return 0, '', ''
 
 
+def get_foreground_pid() -> int:
+    """前景窗口所属进程 PID; 失败返回 0."""
+    try:
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = ctypes.wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
 def format_foreground(label: str = 'fg') -> str:
     """紧凑日志字符串, 直接拼到 logger.info 行尾。
 

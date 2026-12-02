@@ -2,9 +2,11 @@
 TEGG Touch 蛋挞 (PyQt6) - edit_toolbar.py
 编辑模式工具栏 — 可拖动的三行任务布局。
 
-  Row 1: Profile | Quick switch | Opacity | Scale | Minimize | Settings | Close
-  Row 2: Simulation label | Voice label | Soft keyboard label
-  Row 3: Mode switch + contextual controls | Voice | Keyboard + Remap | Run
+  Row 1: Profile | Opacity | Scale | Minimize | Settings | Close
+  Row 2: Input-form tabs (Mouse + Voice | Keyboard assist | Gamepad assist)   | Version
+  Row 3: Content of the selected tab                                          | Run
+         Mouse + Voice: Components | Voice | Soft keyboard | Quick switch
+         Keyboard assist: Key remap.  Gamepad assist: stick mapping (coming soon)
 """
 
 from PyQt6.QtWidgets import (
@@ -22,7 +24,7 @@ from core.constants import (
 from views.toolbar_tip_widget import ToolbarTipWidget
 from views.ui_components import (
     OUTER_RADIUS, INNER_RADIUS, SMALL_RADIUS,
-    RECESSED_BG, PANEL_BG, CONTROL_BG, AMBER_TEXT, text_on_surface,
+    RECESSED_BG, PANEL_BG, CONTROL_BG, AMBER_BG, AMBER_HOVER, AMBER_TEXT, text_on_surface, ui_text,
 )
 
 # ── 功能色保持原配色；基础灰色按表面距离统一 ──
@@ -264,6 +266,117 @@ class _ComponentToggle(_IconTextBtn):
         self._indicator.update()
 
 
+class _InputTabs(QWidget):
+    """输入形态标签栏: 与「键盘 / 手柄」切换同款的分段控件, 选中项琥珀黄。
+
+    槽内最前面是一段固定琥珀色的说明文字 (prefix); 每个标签带图标。图标写在按钮
+    文字里, 字体回退到图标字体, 因此颜色随选中态 (黑 / 灰) 自动变化。
+    """
+
+    changed = pyqtSignal(str)
+
+    def __init__(self, tabs, parent=None, prefix=''):
+        super().__init__(parent)
+        from views.ui_components import SegmentedControl
+        self.buttons = {}
+        font = _make_font(get_font(), 14, bold=True)
+        if _ICON_FONT:
+            font.setFamilies([get_font(), _ICON_FONT])
+        width = 0
+        for key, icon, text in tabs:
+            label = f"{icon}  {text}" if (_ICON_FONT and icon) else text
+            button = QPushButton(label)
+            button.setFont(font)
+            button.setCheckable(True)
+            button.setFixedHeight(32)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _, picked=key: self._pick(picked))
+            self.buttons[key] = button
+            width = max(width, button.fontMetrics().horizontalAdvance(label) + 40)
+        self._control = SegmentedControl(self.buttons, self)
+        prefix_width = 0
+        self.prefix_label = None
+        if prefix:
+            self.prefix_label = QLabel(prefix, self._control)
+            self.prefix_label.setFont(_make_font(get_font(), 13, bold=True))
+            self.prefix_label.setStyleSheet(f'color: {AMBER_BG}; background: transparent; padding: 0 12px 0 10px;')
+            self.prefix_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self._control.layout().insertWidget(0, self.prefix_label)
+            prefix_width = self.prefix_label.sizeHint().width()
+            self.prefix_label.setFixedWidth(prefix_width)   # 不参与分配余宽, 紧贴第一个标签
+        self._control.setFixedWidth(prefix_width + width * len(tabs) + 8)   # 各格等宽, 按最长文字
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self._control)
+        row.addStretch()
+        self.current = tabs[0][0]
+        self.set_current(self.current)
+
+    def _pick(self, key):
+        changed = key != self.current
+        self.set_current(key)
+        if changed:
+            self.changed.emit(key)
+
+    def set_current(self, key):
+        if key not in self.buttons:
+            key = next(iter(self.buttons))
+        self.current = key
+        for name, button in self.buttons.items():
+            button.setChecked(name == key)
+        self._control.set_selected(key)
+
+
+INPUT_TABS = ('mouse', 'keyboard', 'gamepad', 'camera')
+
+
+class _FeedbackBtn(QPushButton):
+    """灰色小按钮 (第二行右侧): 「问题反馈」有新回复时文字右边一个圆圈数字; 「AI 接入」同样式、不带数字。"""
+
+    def __init__(self, parent=None, text=None, tip=None):
+        super().__init__(parent)
+        self._tip = tip
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.setStyleSheet(f"QPushButton {{ background: {C_GRAY}; border: none; border-radius: {INNER_RADIUS}px; }} "
+                           f"QPushButton:hover {{ background: {C_GRAY_H}; }}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 0, 10, 0)
+        lay.setSpacing(6)
+        self._text = QLabel(text or ui_text('问题反馈', 'Feedback'))
+        self._text.setFont(_make_font(get_font(), 13))
+        self._text.setStyleSheet("color: #CCC; background: transparent;")
+        self._text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        lay.addWidget(self._text)
+        self._badge = QLabel('')
+        self._badge.setFixedHeight(18)
+        self._badge.setMinimumWidth(18)
+        self._badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._badge.setFont(_make_font(get_font(), 11, bold=True))
+        self._badge.setStyleSheet(f"color: {AMBER_TEXT}; background: {AMBER_BG}; border-radius: 9px; padding: 0 5px;")
+        self._badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._badge.hide()
+        lay.addWidget(self._badge)
+        self.count = 0
+
+    def set_count(self, count: int):
+        self.count = max(0, int(count or 0))
+        self._badge.setText(str(self.count) if self.count < 100 else '99+')
+        self._badge.setVisible(self.count > 0)
+        if self._tip:
+            self.setToolTip(self._tip)
+        else:
+            self.setToolTip(ui_text(f'开发者回复了你的 {self.count} 条反馈', f'The developer replied to {self.count} of your feedback threads')
+                            if self.count else ui_text('遇到问题或有建议，告诉开发者', 'Tell the developer about a problem or an idea'))
+        self.updateGeometry()
+
+    def sizeHint(self):
+        lay = self.layout()
+        s = lay.sizeHint()
+        return QSize(s.width(), 32)
+
+
 # ═══════════════════════════════════════════════════════════════
 class EditToolbar(QWidget):
     """编辑模式工具栏 — 浮动在场景底部"""
@@ -275,6 +388,8 @@ class EditToolbar(QWidget):
     voice_clicked = pyqtSignal()
     keyboard_clicked = pyqtSignal()
     key_remap_clicked = pyqtSignal()
+    my_keyboard_clicked = pyqtSignal()       # 键盘辅助输入 → 我的键盘 (物理键盘总览)
+    zone_remap_clicked = pyqtSignal()        # 键盘辅助输入 → 区域映射
     run_clicked = pyqtSignal()
     wheel_clicked = pyqtSignal()
     opacity_changed = pyqtSignal(float)
@@ -289,6 +404,14 @@ class EditToolbar(QWidget):
     add_gp_button_clicked = pyqtSignal()
     add_gp_stick_clicked = pyqtSignal()
     gp_wheel_toggle_clicked = pyqtSignal()   # 方向盘 toggle (单例: 显/隐)
+    input_tab_changed = pyqtSignal(str)      # 'mouse' | 'keyboard' | 'gamepad' (仅界面归类, 不影响运行)
+    gamepad_assist_clicked = pyqtSignal(str) # 当前状态: missing (去开启) | reboot (重新检测) | ready (手柄管理)
+    gyro_settings_clicked = pyqtSignal()     # 驱动就绪后的第二个按钮「陀螺仪设置」
+    camera_assist_clicked = pyqtSignal(str)  # 摄像头辅助: missing / incompatible (下载组件) | ready (摄像头设置)
+    feedback_clicked = pyqtSignal()          # 「问题反馈」 → 设置 → 问题反馈
+    ai_clicked = pyqtSignal()                # 「AI 接入」 → 设置 → AI 接入
+    camera_mode_changed = pyqtSignal(str)    # 摄像头辅助: 'always' 一直响应 | 'combo' 复合操作
+    camera_mode_help_clicked = pyqtSignal()  # 开关后的「这是什么？」
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -339,13 +462,12 @@ class EditToolbar(QWidget):
         self._install_tip(self._profile_btn)
         header.addWidget(self._profile_btn)
 
-        self._switch_btn = _IconTextBtn('\uE710', '+', t('profile_switch.entry'), C_GRAY, C_GRAY_H)
+        self._switch_btn = _IconTextBtn('\uE710', '+', ui_text('切换键', 'Switch Key'), C_GRAY, C_GRAY_H)
         if self._switch_btn._icon_lbl:
             self._switch_btn._icon_lbl.setFont(_make_font(_ICON_FONT or fn, 24))
         self._switch_btn.clicked.connect(self.add_profile_switch_clicked.emit)
         self._switch_btn.setToolTip(t('profile_switch.entry_tip'))
         self._install_tip(self._switch_btn)
-        header.addWidget(self._switch_btn)
 
         def slider_group(label, color, low, high, value, callback):
             widget = QWidget()
@@ -398,8 +520,47 @@ class EditToolbar(QWidget):
         line.setFixedHeight(1)
         line.setStyleSheet("background: #444;")
         main.addWidget(line)
-        groups = QHBoxLayout()
-        groups.setSpacing(8)
+        # 下半区: 第一行输入形态标签; 第二行 [灰色分割线 | 当前标签内容 | 分割线 | 版本号 + 启动]
+        lower = QVBoxLayout()
+        lower.setSpacing(10)
+        self._input_tabs = _InputTabs([
+            ('mouse', '\uE962', ui_text('鼠标+语音', 'Mouse + Voice')),
+            ('keyboard', '\uE765', ui_text('键盘辅助输入', 'Keyboard Assist')),
+            ('gamepad', '\uE7FC', ui_text('手柄辅助输入', 'Gamepad Assist')),
+            ('camera', '\uE722', ui_text('摄像头辅助', 'Camera Assist')),
+        ], prefix=ui_text('你的硬件是', 'Your hardware'))
+        self._input_tabs.changed.connect(self._on_input_tab_picked)
+        # 同一行最右边: 灰色「问题反馈」(有新回复时带圆圈数字)
+        tabs_row = QHBoxLayout()
+        tabs_row.setContentsMargins(0, 0, 0, 0)
+        tabs_row.setSpacing(8)
+        tabs_row.addWidget(self._input_tabs, 1)
+        self._ai_btn = _FeedbackBtn(text=ui_text('AI 接入', 'AI'), tip=ui_text(
+            '让你自己的 AI 助手帮你设置蛋挞', 'Let your own AI assistant set TEGG Touch up'))
+        self._ai_btn.set_count(0)
+        self._ai_btn.clicked.connect(self.ai_clicked.emit)
+        tabs_row.addWidget(self._ai_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._feedback_btn = _FeedbackBtn()
+        self._feedback_btn.set_count(0)
+        self._feedback_btn.clicked.connect(self.feedback_clicked.emit)
+        tabs_row.addWidget(self._feedback_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        lower.addLayout(tabs_row)
+        content = QHBoxLayout()
+        content.setSpacing(8)
+        self._content_divider = _VSep()          # 灰色竖线: 下面是当前标签的内容
+        content.addWidget(self._content_divider)
+        self._input_stack = QStackedWidget()
+        content.addWidget(self._input_stack, 1)
+
+        def new_page():
+            widget = QWidget()
+            row = QHBoxLayout(widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            self._input_stack.addWidget(widget)
+            return row
+
+        groups = new_page()
 
         remap = _IconTextBtn("\uE8AB", "⇄", t("toolbar.key_remap"), C_GRAY, C_GRAY_H)
         self._component_width = max(108, remap.sizeHint().width() + 8)
@@ -424,7 +585,7 @@ class EditToolbar(QWidget):
             col.addLayout(row)
             return widget, row
 
-        self._mode_group, mode = group(ui_text("添加模拟组件", "Add input components"), 144 + 3 * self._component_width + 24)
+        self._mode_group, mode = group(ui_text("添加虚拟按键，用鼠标触发键盘", "Add virtual keys, triggered by the mouse"), 144 + 3 * self._component_width + 24)
         self._mode_switch = _ModeSwitch()
         self._mode_switch.requested.connect(self._on_sim_mode_picked)
         self._mode_buttons = self._mode_switch.buttons
@@ -469,32 +630,238 @@ class EditToolbar(QWidget):
         voice.addWidget(voice_button)
         groups.addWidget(voice_widget)
         groups.addWidget(_VSep())
-        keys_widget, keys = group(t("toolbar.keyboard"), self._component_width * 2 + 8)
+        keys_widget, keys = group(t("toolbar.keyboard"), self._component_width)
         self._keyboard_btn = _IconTextBtn("\uE765", "⌨", ui_text("打开", "Show"), C_GRAY, C_GRAY_H, width=self._component_width)
         self._keyboard_btn.clicked.connect(self.keyboard_clicked.emit)
         self._keyboard_btn.setToolTip(t("tooltip.keyboard"))
         self._install_tip(self._keyboard_btn)
         keys.addWidget(self._keyboard_btn)
+        groups.addWidget(keys_widget)
+        groups.addWidget(_VSep())
+        switch_widget, switch_row = group(t('profile_switch.entry'), self._component_width)
+        switch_row.addWidget(self._switch_btn)
+        groups.addWidget(switch_widget)
+        groups.addStretch()
+
+        # 键盘辅助输入: 目前只有键盘映射 (功能不变, 从软键盘旁边挪过来)
+        keyboard_page = new_page()
+        remap_widget, remap_row = group(ui_text('在蛋挞运行时改变键值', 'Change key values while TEGG Touch runs'))
+        self._my_keyboard_btn = _IconTextBtn("\uE765", "⌨", ui_text('我的键盘', 'My Keyboard'),
+                                             C_GRAY, C_GRAY_H, width=self._component_width)
+        self._my_keyboard_btn.setFixedWidth(max(self._component_width,
+                                                self._my_keyboard_btn.sizeHint().width() + 8))
+        self._my_keyboard_btn.clicked.connect(self.my_keyboard_clicked.emit)
+        self._my_keyboard_btn.setToolTip(ui_text('查看哪些物理按键在运行时会改变，点击按键可编辑',
+                                                 'See which physical keys change while running; click a key to edit'))
+        self._install_tip(self._my_keyboard_btn)
+        remap_row.addWidget(self._my_keyboard_btn)
         remap.clicked.connect(self.key_remap_clicked.emit)
         remap.setToolTip(t("tooltip.key_remap"))
         self._install_tip(remap)
-        keys.addWidget(remap)
-        groups.addWidget(keys_widget)
+        remap_row.addWidget(remap)
+        self._zone_remap_btn = _IconTextBtn("\uE8A9", "▦", ui_text('区域映射', 'Zone Remap'),
+                                            C_GRAY, C_GRAY_H, width=self._component_width)
+        self._zone_remap_btn.setFixedWidth(max(self._component_width,
+                                               self._zone_remap_btn.sizeHint().width() + 8))
+        self._zone_remap_btn.clicked.connect(self.zone_remap_clicked.emit)
+        self._zone_remap_btn.setToolTip(ui_text('把一片按键设成同一个键值，按到区域里任意一个键都算',
+                                                'Make a patch of keys act as one key; any key in the zone counts'))
+        self._install_tip(self._zone_remap_btn)
+        remap_row.addWidget(self._zone_remap_btn)
+        remap_row.addStretch()
+        keyboard_page.addWidget(remap_widget)
+        keyboard_page.addStretch()
+
+        # 手柄辅助输入: 一个按钮随驱动状态变化 (开启 → 重新检测 → 手柄管理), 上方一行状态说明
+        gamepad_page = new_page()
+        gp_widget, gp_row = group('')
+        self._gp_status_lbl = gp_widget.layout().itemAt(0).widget()
+        self._gp_map_btn = _IconTextBtn("\uE7FC", "GP", '', C_GRAY, C_GRAY_H, width=self._component_width)
+        self._gp_map_btn.clicked.connect(lambda: self.gamepad_assist_clicked.emit(self._gp_state))
+        self._install_tip(self._gp_map_btn)
+        gp_row.addWidget(self._gp_map_btn)
+        # 陀螺仪设置: 只在驱动就绪 (ready) 时出现, 紧跟手柄设置
+        self._gyro_btn = _IconTextBtn("\uE7AD", "\u21BB", ui_text('陀螺仪设置', 'Gyro Settings'),
+                                      C_GRAY, C_GRAY_H, width=self._component_width)
+        self._gyro_btn.setFixedWidth(max(self._component_width, self._gyro_btn.sizeHint().width() + 8))
+        self._gyro_btn.clicked.connect(self.gyro_settings_clicked.emit)
+        self._gyro_btn.setToolTip(ui_text('用 PS5 / PS4 / Switch Pro 等手柄的陀螺仪瞄准、倾斜或甩动触发按键',
+                                          'Use the gyro of PS5 / PS4 / Switch Pro controllers to aim, tilt or shake'))
+        self._install_tip(self._gyro_btn)
+        gp_row.addWidget(self._gyro_btn)
+        gp_row.addStretch()
+        gamepad_page.addWidget(gp_widget)
+        gamepad_page.addStretch()
+
+        # 摄像头辅助: 一个按钮随补充包状态变化 (下载组件 → 摄像头设置), 上方一行状态说明
+        camera_page = new_page()
+        cam_widget, cam_row = group('')
+        self._cam_status_lbl = cam_widget.layout().itemAt(0).widget()
+        self._cam_btn = _IconTextBtn("\uE722", "CAM", '', C_GRAY, C_GRAY_H, width=self._component_width)
+        self._cam_btn.clicked.connect(lambda: self.camera_assist_clicked.emit(self._cam_state))
+        self._install_tip(self._cam_btn)
+        cam_row.addWidget(self._cam_btn)
+        cam_row.addStretch()
+        camera_page.addWidget(cam_widget)
+        # 第二块 (组件装好后才显示): 「操作模式 这是什么？」 一行, 下面是「一直响应 | 复合操作」开关
+        self._cam_mode_sep = _VSep()
+        camera_page.addWidget(self._cam_mode_sep)
+        self._cam_mode_group = QWidget()
+        mode_col = QVBoxLayout(self._cam_mode_group)
+        mode_col.setContentsMargins(0, 0, 0, 0)
+        mode_col.setSpacing(8)
+        mode_title = QHBoxLayout()
+        mode_title.setSpacing(6)
+        mode_label = QLabel(ui_text('操作模式', 'Mode'))
+        mode_label.setFixedHeight(18)
+        mode_label.setFont(_make_font(fn, 12))
+        mode_label.setStyleSheet("color: #AAA; background: transparent;")
+        mode_title.addWidget(mode_label)
+        from views.ui_components import SegmentedControl
+        self._cam_mode_btns = {}
+        for key, (zh, en) in (('always', ('一直响应', 'Always on')), ('combo', ('复合操作', 'Combined'))):
+            button = QPushButton(ui_text(zh, en))
+            button.setFont(_make_font(fn, 13, bold=True))
+            button.setFixedHeight(32)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(ui_text('一直响应：摄像头不管真鼠标；复合操作：真鼠标在动时摄像头暂停，松开鼠标后接管',
+                                      'Always on: the camera ignores the real mouse. Combined: it pauses while the mouse moves.'))
+            button.clicked.connect(lambda _=False, picked=key: self._on_camera_mode_picked(picked))
+            self._cam_mode_btns[key] = button
+        self._cam_mode = SegmentedControl(self._cam_mode_btns)
+        self._cam_mode.setFixedWidth(max(196, max(b.fontMetrics().horizontalAdvance(b.text()) for b in self._cam_mode_btns.values()) * 2 + 48))
+        self._cam_mode_value = 'combo'
+        self._cam_mode.set_selected('combo')
+        self._cam_mode_help = QPushButton(ui_text('这是什么？', 'What is this?'))
+        self._cam_mode_help.setFont(_make_font(fn, 12))
+        self._cam_mode_help.setFixedHeight(18)
+        self._cam_mode_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cam_mode_help.setStyleSheet(f'QPushButton {{ color: {AMBER_BG}; background: transparent; border: none; '
+                                          f'text-decoration: underline; padding: 0; }}')
+        self._cam_mode_help.clicked.connect(self.camera_mode_help_clicked.emit)
+        mode_title.addWidget(self._cam_mode_help)
+        mode_title.addStretch()
+        mode_col.addLayout(mode_title)
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(self._cam_mode)
+        mode_row.addStretch()
+        mode_col.addLayout(mode_row)
+        camera_page.addWidget(self._cam_mode_group)
+        camera_page.addStretch()
+
         self._launch_separator = _VSep()
-        groups.addWidget(self._launch_separator)
-        launch_widget, launch = group(f"{ui_text('蛋挞', 'TEGG Touch')} v{APP_VERSION}")
-        self._brand_label = launch_widget.layout().itemAt(0).widget()
+        content.addWidget(self._launch_separator)
+        # 版本号与各组小标题同一行 (同高 18px, 间距 8px), 贴着启动按钮顶部, 右对齐
+        launch_col = QVBoxLayout()
+        launch_col.setContentsMargins(0, 0, 0, 0)
+        launch_col.setSpacing(8)
+        self._brand_label = QLabel(f"{ui_text('蛋挞', 'TEGG Touch')} v{APP_VERSION}")
+        self._brand_label.setFixedHeight(18)
+        self._brand_label.setFont(_make_font(fn, 12))
+        self._brand_label.setStyleSheet("color: #AAA; background: transparent;")
         self._brand_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        run = _IconTextBtn("\uE768", "▶", t("toolbar.start"), C_AMBER_D, C_AMBER, fg="#FFF")
-        run.setMinimumWidth(96)
+        launch_col.addWidget(self._brand_label)
+        # 与分段控件选中项同一种琥珀黄 (原来的 #D97706 偏橙)
+        run = _IconTextBtn("\uE768", "▶", t("toolbar.start"), AMBER_BG, AMBER_HOVER, fg=AMBER_TEXT)
+        run.setMinimumWidth(max(96, self._component_width + 16))   # 主操作比组件按钮宽
         self._run_btn = run
         run.clicked.connect(self.run_clicked.emit)
         run.setToolTip(t("tooltip.start"))
         self._install_tip(run)
-        launch.addWidget(run)
-        groups.addWidget(launch_widget, 1)
-        main.addLayout(groups)
+        launch_col.addWidget(run)
+        launch_col.addStretch()
+        content.addLayout(launch_col)
+        lower.addLayout(content)
+        main.addLayout(lower)
         self._refresh_mode_visual()
+        self.set_gamepad_assist_state('missing')
+        self.set_camera_assist_state('missing')
+
+    # ── 输入形态标签 ─────────────────────────────────────────
+
+    def _on_input_tab_picked(self, tab: str):
+        self._input_stack.setCurrentIndex(INPUT_TABS.index(tab))
+        self.input_tab_changed.emit(tab)
+
+    def set_gamepad_assist_state(self, state: str, enabled: bool = False):
+        """手柄辅助输入标签: missing=需装驱动 / reboot=待重启 / ready=可设置映射。"""
+        from views.ui_components import ui_text
+        self._gp_state = state if state in ('missing', 'reboot', 'ready') else 'missing'
+        if self._gp_state == 'missing':
+            status = ui_text('摇杆转按键键值，重定义手柄操作 · 需要先安装驱动',
+                             'Sticks to key values, redefine your controller · drivers needed')
+            label, icon, tip = ui_text('开启', 'Turn On'), '\uE7FC', ui_text(
+                '安装所需驱动并开启手柄辅助输入', 'Install the drivers and turn on Gamepad Assist')
+        elif self._gp_state == 'reboot':
+            status = ui_text('摇杆转按键键值，重定义手柄操作 · 如果未生效，需要重启电脑',
+                             'Sticks to key values, redefine your controller · restart if it does not take effect')
+            label, icon, tip = ui_text('重新检测', 'Check Again'), '\uE72C', ui_text(
+                '点这里确认驱动是否已生效；如果未生效，需要重启电脑', 'Click to check the drivers; if they do not work, restart the computer')
+        else:
+            status = (ui_text('摇杆转按键键值，重定义手柄操作 · 本方案已启用',
+                              'Sticks to key values, redefine your controller · on in this profile')
+                      if enabled else
+                      ui_text('摇杆转按键键值，重定义手柄操作 · 本方案未启用',
+                              'Sticks to key values, redefine your controller · off in this profile'))
+            label, icon, tip = ui_text('手柄设置', 'Gamepad Map'), '\uE7FC', ui_text(
+                '为每个手柄设置摇杆方向和按键的映射', 'Map stick directions and buttons for each controller')
+        self._gp_status_lbl.setText(status)
+        self._gp_map_btn.set_label(label)
+        self._gp_map_btn.set_icon_text(icon, 'GP')
+        self._gp_map_btn.setToolTip(tip)
+        self._gyro_btn.setVisible(self._gp_state == 'ready')
+
+    def set_camera_assist_state(self, state: str, enabled: bool = False):
+        """摄像头辅助标签: missing=补充包未下载 / incompatible=要更新补充包 / ready=可设置。"""
+        from views.ui_components import ui_text
+        self._cam_state = state if state in ('missing', 'incompatible', 'ready') else 'missing'
+        summary = ui_text('俯拍摄像头看手：手势按键、空气鼠标、手移动出 WASD',
+                          'Overhead camera: gestures to keys, air mouse, hand moves to WASD')
+        if self._cam_state == 'missing':
+            status = summary + ui_text(' · 需要先下载组件', ' · component needed')
+            label, icon, tip = ui_text('下载组件', 'Download'), '\uE896', ui_text(
+                '下载摄像头辅助组件（约 42 MB），下载后才能使用', 'Download the Camera Assist component (about 42 MB)')
+        elif self._cam_state == 'incompatible':
+            status = summary + ui_text(' · 组件需要更新', ' · component needs an update')
+            label, icon, tip = ui_text('更新组件', 'Update'), '\uE896', ui_text(
+                '已装的组件和这个版本的蛋挞不匹配，重新下载',
+                'The installed component does not match this version; download it again')
+        else:
+            status = summary + (ui_text(' · 本方案已启用', ' · on in this profile') if enabled
+                                else ui_text(' · 本方案未启用', ' · off in this profile'))
+            label, icon, tip = ui_text('摄像头设置', 'Camera Setup'), '\uE722', ui_text(
+                '选择摄像头，设置左手、右手各做什么', 'Pick the camera and choose what each hand does')
+        self._cam_status_lbl.setText(status)
+        ready = self._cam_state == 'ready'
+        self._cam_mode_sep.setVisible(ready)
+        self._cam_mode_group.setVisible(ready)
+        self._cam_btn.set_label(label)
+        self._cam_btn.set_icon_text(icon, 'CAM')
+        self._cam_btn.setToolTip(tip)
+        # 与陀螺仪设置同法: 至少组件宽, 文字长时 (摄像头设置 / Camera Setup) 按内容放宽
+        self._cam_btn.setFixedWidth(self._component_width)
+        self._cam_btn.setFixedWidth(max(self._component_width, self._cam_btn.sizeHint().width() + 8))
+
+    def _on_camera_mode_picked(self, mode: str):
+        changed = mode != self._cam_mode_value
+        self.set_camera_mode(mode)
+        if changed:
+            self.camera_mode_changed.emit(mode)
+
+    def set_camera_mode(self, mode: str):
+        """摄像头辅助模式开关: 'always' | 'combo' (按方案保存)。"""
+        self._cam_mode_value = mode if mode in ('always', 'combo') else 'combo'
+        self._cam_mode.set_selected(self._cam_mode_value)
+
+    def set_feedback_unread(self, count: int):
+        """「问题反馈」上的圆圈数字 = 有新回复的反馈条数 (0 隐藏)。"""
+        self._feedback_btn.set_count(count)
+
+    def set_input_tab(self, tab: str):
+        """恢复上次选择的标签 (不发信号)。"""
+        tab = tab if tab in INPUT_TABS else 'mouse'
+        self._input_tabs.set_current(tab)
+        self._input_stack.setCurrentIndex(INPUT_TABS.index(tab))
 
     def _refresh_mode_visual(self):
         self._mode_switch.set_mode(self._sim_mode)

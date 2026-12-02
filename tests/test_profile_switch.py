@@ -374,7 +374,10 @@ class RuntimeSwitchTests(unittest.TestCase):
     def test_toolbar_entry_matches_add_button_width_and_sliders_use_two_rows(self):
         toolbar = self.window._edit_toolbar
         self.assertEqual(toolbar._switch_btn.width(), toolbar._add_kb_btn.width())
-        self.assertGreater(toolbar._switch_btn.x(), toolbar._profile_btn.x())
+        # 方案切换入口在「鼠标+语音」标签页里, 位于顶部方案列表下方
+        self.assertTrue(toolbar._input_stack.widget(0).isAncestorOf(toolbar._switch_btn))
+        self.assertGreater(toolbar._switch_btn.mapTo(toolbar, QPoint()).y(),
+                           toolbar._profile_btn.mapTo(toolbar, QPoint()).y())
         self.assertLess(toolbar._val_lbl.mapTo(toolbar, QPoint()).y(), toolbar._slider.mapTo(toolbar, QPoint()).y())
 
 

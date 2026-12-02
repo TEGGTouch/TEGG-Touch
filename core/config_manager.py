@@ -325,6 +325,57 @@ def _save_index(index: dict):
 
 # ─── 初始化 / 迁移 ───────────────────────────────────────────
 
+def _strip_pad_ids(data, remember: bool = False) -> bool:
+    """Profile dict: move gamepad settings saved under a device id (older builds keyed them by
+    the controller's serial, i.e. its Bluetooth address) onto card positions. True if changed.
+    remember=True (this PC's own profiles): the controller is bound to its card."""
+    mapping = data.get('gamepad_mapping') if isinstance(data, dict) else None
+    controllers = mapping.get('controllers') if isinstance(mapping, dict) else None
+    if not isinstance(controllers, dict):
+        return False
+    from core.pad_bindings import POSITIONS, to_positions
+    if all(str(k) in POSITIONS for k in controllers):
+        return False
+    from engine.gamepad_mapper import valid_controller_key
+    mapping['controllers'] = to_positions({str(k): v for k, v in controllers.items()
+                                           if valid_controller_key(k)}, remember=remember)
+    return True
+
+
+def _strip_pad_ids_on_disk():
+    """Once per start: rewrite profiles that still hold device ids (see _strip_pad_ids)."""
+    if not os.path.isdir(PROFILES_DIR):
+        return
+    changed = 0
+    for name in sorted(os.listdir(PROFILES_DIR)):
+        path = os.path.join(PROFILES_DIR, name)
+        if not name.endswith('.json') or name.startswith('_') or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                data = json.load(f)
+            if _strip_pad_ids(data, remember=True):
+                _atomic_write_json(path, data)
+                changed += 1
+        except Exception as e:
+            logger.warning("手柄设置迁移失败 (%s): %s", name, e)
+    if changed:
+        logger.info("手柄设置改为按「手柄 1~6」保存: 迁移了 %d 个方案", changed)
+
+
+def _profile_bytes(path: str) -> bytes:
+    """A profile file's content for export, without device ids."""
+    with open(path, 'rb') as f:
+        raw = f.read()
+    try:
+        data = json.loads(raw.decode('utf-8-sig'))
+    except ValueError:
+        return raw
+    if not _strip_pad_ids(data):
+        return raw
+    return (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+
 def init_profiles():
     """初始化方案系统。如果 profiles/ 不存在，从 config.json 迁移。
 
@@ -335,6 +386,7 @@ def init_profiles():
 
     index_path = _index_path()
     if os.path.exists(index_path):
+        _strip_pad_ids_on_disk()
         index = _load_index()
         name = index.get("active", DEFAULT_PROFILE_NAME)
         cfg = load_profile(name)
@@ -412,6 +464,13 @@ def load_config_from_file(filepath: str) -> dict:
         # src=物理键名; dst=动作字符串 (同 _smart_trigger 语法); mode=hold|click|toggle
         'key_remaps': [],
         'key_remap_enabled': True,
+        # 键盘映射模式 (per-profile): 'single' 单键映射 (key_remaps) | 'zone' 区域映射 (key_zones)
+        'key_remap_mode': 'single',
+        'key_zones': [],
+        # 手柄辅助输入 (per-profile): 真手柄摇杆/按键 → 虚拟手柄按键或动作, 见 engine/gamepad_mapper.py
+        'gamepad_mapping': {'enabled': False, 'controllers': {}},
+        # 摄像头辅助 (per-profile): 俯拍摄像头 → 每只手的用途, 见 engine/camera_mapper.py
+        'camera_assist': None,
         # 模拟模式 (per-profile): 'keyboard' | 'gamepad'; None 表示该 profile 未设置, 调用方回退
         'sim_mode': None,
         # 外观 (per-profile, None 表示该 profile 未设置, 调用方回退全局 hotkeys 做一次性迁移)
@@ -532,6 +591,21 @@ def load_config_from_file(filepath: str) -> dict:
         result['key_remaps'] = _validate_key_remaps(data.get('key_remaps', []))
         kre = data.get('key_remap_enabled', True)
         result['key_remap_enabled'] = bool(kre) if isinstance(kre, bool) else True
+        # 键盘区域映射 (per-profile)
+        from core.key_zones import normalize_zones
+        result['key_remap_mode'] = 'zone' if data.get('key_remap_mode') == 'zone' else 'single'
+        # 从没设置过区域的方案给一套默认「大板」; 用户删光后保留空列表
+        if 'key_zones' in data:
+            result['key_zones'] = normalize_zones(data.get('key_zones'))
+        else:
+            from core.key_zones import default_zones
+            result['key_zones'] = default_zones()
+        # 手柄辅助输入 (per-profile)
+        from engine.gamepad_mapper import normalize_config
+        result['gamepad_mapping'] = normalize_config(data.get('gamepad_mapping'))
+        # 摄像头辅助 (per-profile)
+        from engine.camera_mapper import normalize_config as normalize_camera
+        result['camera_assist'] = normalize_camera(data.get('camera_assist'))
         # 模拟模式 (per-profile)
         raw_sim = data.get('sim_mode')
         if raw_sim in ('keyboard', 'gamepad'):
@@ -608,6 +682,10 @@ def save_config_to_file(filepath: str, *, geometry, transparency, buttons,
                          apps=None,
                          key_remaps=None,
                          key_remap_enabled=None,
+                         gamepad_mapping=None,
+                         camera_assist=None,
+                         key_remap_mode=None,
+                         key_zones=None,
                          sim_mode=None,
                          wheel_style=None,
                          cursor_styles=None,
@@ -731,6 +809,23 @@ def save_config_to_file(filepath: str, *, geometry, transparency, buttons,
         data['key_remaps'] = _validate_key_remaps(key_remaps)
     if key_remap_enabled is not None:
         data['key_remap_enabled'] = bool(key_remap_enabled)
+
+    # 键盘区域映射 (per-profile)
+    if key_remap_mode in ('single', 'zone'):
+        data['key_remap_mode'] = key_remap_mode
+    if key_zones is not None:
+        from core.key_zones import normalize_zones
+        data['key_zones'] = normalize_zones(key_zones)
+
+    # 手柄辅助输入 (per-profile)
+    if gamepad_mapping is not None:
+        from engine.gamepad_mapper import normalize_config
+        data['gamepad_mapping'] = normalize_config(gamepad_mapping)
+
+    # 摄像头辅助 (per-profile)
+    if camera_assist is not None:
+        from engine.camera_mapper import normalize_config as normalize_camera
+        data['camera_assist'] = normalize_camera(camera_assist)
 
     # 模拟模式 (per-profile)
     if sim_mode in ('keyboard', 'gamepad'):
@@ -922,20 +1017,67 @@ def rename_profile(old_name: str, new_name: str) -> bool:
 
 # ─── 导入导出 ─────────────────────────────────────────────────
 
+CAMERA_GESTURES_KEY = '_camera_gestures'      # custom camera gestures carried by an exported profile
+
+
+def _used_custom_gestures(data: dict) -> dict:
+    """slot -> [gesture] from the global gesture library that this profile's camera assist uses."""
+    from core import camera_profile
+    hands = ((data.get('camera_assist') or {}).get('hands') or {})
+    lib = camera_profile.load_library()
+    out = {}
+    for slot, hand in hands.items():
+        if not isinstance(hand, dict) or slot not in lib['hands']:
+            continue
+        ids = {k[len('custom:'):] for k in list((hand.get('gestures') or {}).keys()) + list(hand.get('disabled') or [])
+               if isinstance(k, str) and k.startswith('custom:')}
+        found = [g for g in lib['hands'][slot]['gestures'] if g['id'] in ids]
+        if found:
+            out[slot] = found
+    return out
+
+
 def export_profile(name: str, dest_path: str) -> bool:
-    """导出指定方案的 JSON 文件到目标路径。"""
+    """导出指定方案的 JSON 文件到目标路径。用到的自定义摄像头手势 (全局手势库里的) 一起写进文件,
+    换一台电脑导入时也能用 (CAMERA_GESTURES_KEY)。"""
     src = _profile_path(name)
     if not os.path.exists(src):
         logger.error(f"导出失败: 方案文件不存在 {src}")
         return False
     try:
-        import shutil
-        shutil.copy2(src, dest_path)
-        logger.info(f"方案导出成功: {name} -> {dest_path}")
+        with open(src, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        _strip_pad_ids(data)
+        gestures = _used_custom_gestures(data)
+        if gestures:
+            data[CAMERA_GESTURES_KEY] = gestures
+        _atomic_write_json(dest_path, data)
+        logger.info(f"方案导出成功: {name} -> {dest_path}（自定义手势 {sum(len(v) for v in gestures.values())} 个）")
         return True
     except Exception as e:
         logger.error(f"方案导出失败: {e}")
         return False
+
+
+def _merge_custom_gestures(carried) -> int:
+    """Add carried custom gestures to the local library (an id already there is kept as it is)."""
+    from core import camera_profile
+    if not isinstance(carried, dict):
+        return 0
+    lib = camera_profile.load_library()
+    added = 0
+    for slot, gestures in carried.items():
+        if slot not in lib['hands'] or not isinstance(gestures, list):
+            continue
+        have = {g['id'] for g in lib['hands'][slot]['gestures']}
+        for g in gestures:
+            if isinstance(g, dict) and g.get('id') not in have:
+                lib['hands'][slot]['gestures'].append(g)
+                have.add(g.get('id'))
+                added += 1
+    if added:
+        camera_profile.save_library(lib)
+    return added
 
 
 def import_profile(src_path: str) -> str | None:
@@ -969,11 +1111,14 @@ def import_profile(src_path: str) -> str | None:
         name = f"{base_name}_{counter}"
         counter += 1
 
-    # 写入 profiles 目录
+    # 写入 profiles 目录 (带来的自定义摄像头手势并入本机手势库, 不留在方案文件里)
     dest = _profile_path(name)
     try:
-        import shutil
-        shutil.copy2(src_path, dest)
+        carried = data.pop(CAMERA_GESTURES_KEY, None)
+        _strip_pad_ids(data)            # someone else's controller ids never land on this PC
+        _atomic_write_json(dest, data)
+        if carried:
+            logger.info('导入方案带来的自定义手势: 新增 %d 个', _merge_custom_gestures(carried))
     except Exception as e:
         logger.error(f"导入复制文件失败: {e}")
         return None
@@ -1028,6 +1173,9 @@ def load_hotkeys() -> dict:
             result['sim_mode'] = data['sim_mode']
         if 'gamepad_install_seen' in data:
             result['gamepad_install_seen'] = data['gamepad_install_seen']
+        # 编辑工具栏上次选择的输入形态标签 (全局)
+        if data.get('toolbar_input_tab') in ('mouse', 'keyboard', 'gamepad', 'camera'):
+            result['toolbar_input_tab'] = data['toolbar_input_tab']
         # 保留 wheel_style (方向盘样式: variant + color, 全局)
         if 'wheel_style' in data:
             result['wheel_style'] = data['wheel_style']
@@ -1060,3 +1208,108 @@ def save_hotkeys(hotkeys: dict) -> bool:
     except Exception as e:
         logger.error(f"快捷键配置保存失败: {e}")
         return False
+
+
+# ─── 打包全部配置 (方案管理 → 打包全部配置) ─────────────────────────────
+
+# 全局设置里和方案一起才完整的部分; 缓存、更新检查记录、问题反馈的本机密钥 (cloud.json) 不打包
+PACK_SETTINGS = ('hotkeys.json', 'profile_switches.json', 'camera_calibration.json', 'camera_gestures.json',
+                 'camera_motion/fingers-left.json', 'camera_motion/fingers-right.json',   # 手指动作的原始录制
+                 'camera_motion/move-left.json', 'camera_motion/move-right.json')         # 移动姿态的原始录制
+PACK_FORMAT = 'teggtouch.pack/1'
+PACK_MAX_BYTES = 200 * 1024 * 1024
+
+
+def export_all(dest_zip: str) -> int:
+    """把 profiles/ 下所有方案和 PACK_SETTINGS 打成一个 zip; 返回打包的方案数。"""
+    import json as _json
+    import time as _time
+    import zipfile
+    from core.constants import APP_VERSION
+    settings_dir = os.path.dirname(HOTKEYS_FILE)
+    profiles = 0
+    tmp = dest_zip + '.tmp'
+    with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zf:
+        if os.path.isdir(PROFILES_DIR):
+            for name in sorted(os.listdir(PROFILES_DIR)):
+                path = os.path.join(PROFILES_DIR, name)
+                if name.endswith('.json') and os.path.isfile(path):
+                    zf.writestr(f'profiles/{name}', _profile_bytes(path))
+                    if not name.startswith('_'):
+                        profiles += 1
+        for name in PACK_SETTINGS:
+            path = os.path.join(settings_dir, name)
+            if os.path.isfile(path):
+                zf.write(path, f'settings/{name}')
+        zf.writestr('teggtouch-pack.json', _json.dumps({
+            'format': PACK_FORMAT, 'app': APP_VERSION,
+            'created': _time.strftime('%Y-%m-%d %H:%M:%S'), 'profiles': profiles}, ensure_ascii=False, indent=2))
+    os.replace(tmp, dest_zip)
+    logger.info('打包全部配置: %d 个方案 → %s', profiles, dest_zip)
+    return profiles
+
+
+def read_pack(src_zip: str) -> dict:
+    """Check a pack made by export_all: {'profiles': [names], 'settings': [names], 'app': version}.
+    Raises ValueError with a readable reason. Only the known files are looked at (no other paths)."""
+    import json as _json
+    import zipfile
+    try:
+        zf = zipfile.ZipFile(src_zip)
+    except (OSError, zipfile.BadZipFile) as e:
+        raise ValueError(f'不是有效的压缩包：{e}')
+    with zf:
+        names = set(zf.namelist())
+        if 'teggtouch-pack.json' not in names:
+            raise ValueError('不是蛋挞的配置包（缺少 teggtouch-pack.json）')
+        meta = _json.loads(zf.read('teggtouch-pack.json').decode('utf-8'))
+        if meta.get('format') != PACK_FORMAT:
+            raise ValueError('配置包格式不对')
+        if sum(i.file_size for i in zf.infolist()) > PACK_MAX_BYTES:
+            raise ValueError('配置包太大')
+        profiles = sorted(n[len('profiles/'):-len('.json')] for n in names
+                          if n.startswith('profiles/') and n.endswith('.json') and n.count('/') == 1
+                          and not n[len('profiles/'):].startswith('_') and '..' not in n and '\\' not in n)
+        settings = [s for s in PACK_SETTINGS if f'settings/{s}' in names]
+    return {'profiles': profiles, 'settings': settings, 'app': meta.get('app', '')}
+
+
+def import_all(src_zip: str) -> dict:
+    """导入配置包: back up the current settings first (settings/backups/), then write the pack's
+    profiles (same names are replaced, other local profiles stay, new ones join the list) and its
+    global settings. Returns {'profiles': n, 'settings': [...], 'backup': path}."""
+    import json as _json
+    import time as _time
+    import zipfile
+    info = read_pack(src_zip)
+    settings_dir = os.path.dirname(HOTKEYS_FILE)
+    backup_dir = os.path.join(settings_dir, 'backups')
+    os.makedirs(backup_dir, exist_ok=True)
+    backup = os.path.join(backup_dir, 'before-import-' + _time.strftime('%Y%m%d-%H%M%S') + '.zip')
+    export_all(backup)
+    index = _load_index()
+    names = list(index.get('profiles', []))
+    imported = 0
+    with zipfile.ZipFile(src_zip) as zf:
+        for name in info['profiles']:
+            data = _json.loads(zf.read(f'profiles/{name}.json').decode('utf-8'))
+            if not isinstance(data, dict) or 'buttons' not in data:
+                logger.warning('导入配置包: 跳过无效方案 %s', name)
+                continue
+            _strip_pad_ids(data)
+            _atomic_write_json(_profile_path(name), data)
+            if name not in names:
+                names.append(name)
+            imported += 1
+        for name in info['settings']:
+            dest = os.path.join(settings_dir, *name.split('/'))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest + '.tmp', 'wb') as out:
+                out.write(zf.read(f'settings/{name}'))
+            os.replace(dest + '.tmp', dest)
+    index['profiles'] = names
+    if index.get('active') not in names and names:
+        index['active'] = names[0]
+    _save_index(index)
+    logger.info('导入配置包: %d 个方案, 设置 %s, 之前的配置备份在 %s', imported, info['settings'], backup)
+    return {'profiles': imported, 'settings': info['settings'], 'backup': backup}

@@ -128,11 +128,17 @@ class KeyRemapDialog(QDialog):
 
     CAPTURE_TIMEOUT_MS = 8000
 
+    # 状态行文字 (子类区域映射会覆盖)
+    STATUS_NAME = ('单键映射', 'Single-key remap')
+    STATUS_OTHER = ('区域映射', 'zone remap')
+
     def __init__(self, key_remaps=None, enabled=True, parent=None,
-                 xmacros=None, apps=None, recenter_targets=None):
+                 xmacros=None, apps=None, recenter_targets=None, active=True):
         super().__init__(parent)
         self._remaps = [dict(r) for r in (key_remaps or [])]
-        self._enabled = bool(enabled)
+        # 启用与否由「我的键盘」的模式切换决定, 这里只显示状态; 保存时总是写 True
+        self._enabled = True
+        self._active = bool(active)
         self._macros = list(xmacros or [])
         self._apps = [dict(a) for a in (apps or [])]
         self._recenter_targets = [dict(x) for x in (recenter_targets or [])]
@@ -153,7 +159,13 @@ class KeyRemapDialog(QDialog):
         _detect_icon_font()
         self._init_ui()
         from views.ui_components import finish_dialog
-        finish_dialog(self, (1280, 820), actions=[t("key_remap.add"), t("key_remap.delete"), t("key_remap.save")], columns=True, guidance=('① 选择或新增映射 → ② 捕获来源键 → ③ 设置目标与行为', '1 Select or add a mapping → 2 Capture its source → 3 Set the target and behavior'), scope=self._editor_form, scope_actions=[t("key_remap.delete"), t("key_remap.save")])
+        # 取消: 灰色, 放在删除和保存之间, 不保存直接关闭 (不受「未选中条目」禁用)
+        self._cancel_btn = QPushButton(t("dialog.cancel"))
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setStyleSheet(f"QPushButton {{ background: {C_GRAY}; color: #E0E0E0; border: none; border-radius: 6px; }} "
+                                       f"QPushButton:hover {{ background: {C_GRAY_H}; }}")
+        self._cancel_btn.clicked.connect(self.reject)
+        finish_dialog(self, (1280, 820), actions=[t("key_remap.add"), t("key_remap.delete"), self._cancel_btn, t("key_remap.save")], columns=True, guidance=('① 选择或新增映射 → ② 捕获来源键 → ③ 设置目标与行为', '1 Select or add a mapping → 2 Capture its source → 3 Set the target and behavior'), scope=self._editor_form, scope_actions=[t("key_remap.delete"), t("key_remap.save")])
         self._rebuild_list()
         if self._remaps:
             self._list.setCurrentRow(0)
@@ -244,10 +256,20 @@ class KeyRemapDialog(QDialog):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(8)
 
-        # 总开关
-        self._enable_cb = _CheckToggle(t("key_remap.enable"), fn, self._enabled)
-        self._enable_cb.toggled = self._on_enable_toggled
-        v.addWidget(self._enable_cb)
+        # 状态 (只读): 当前方案在「我的键盘」里选中的是不是这种映射
+        from views.ui_components import ui_text
+        name = ui_text(*self.STATUS_NAME)
+        if self._active:
+            text, color = ui_text(f'● {name}：启用中', f'● {name}: active'), '#4ADE80'
+        else:
+            text, color = (ui_text(f'○ {name}：未启用（当前用{self.STATUS_OTHER[0]}，在「我的键盘」切换）',
+                                   f'○ {name}: not active (using {self.STATUS_OTHER[1]}; switch in My Keyboard)'),
+                           '#9CA3AF')
+        self._status_lbl = QLabel(text)
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setFont(_make_font(fn, 13, bold=True))
+        self._status_lbl.setStyleSheet(f"color: {color}; background: transparent;")
+        v.addWidget(self._status_lbl)
         v.addSpacing(4)
 
         self._list = QListWidget()
@@ -284,7 +306,7 @@ class KeyRemapDialog(QDialog):
         return wrap
 
     def _on_enable_toggled(self):
-        self._enabled = self._enable_cb.isChecked()
+        pass   # 旧的总开关已移除, 保留空方法兼容
 
     # ── Col2: 编辑区 ──
 
@@ -855,6 +877,23 @@ class KeyRemapDialog(QDialog):
         self._list.setCurrentRow(len(self._remaps) - 1)
         # 新建即进入捕获, 少点一次
         self._on_capture_clicked()
+
+    def focus_key(self, name: str):
+        """从「我的键盘」点进来: 选中该键已有的映射; 没有就新建一条并填好来源键。"""
+        name = (name or '').strip().lower()
+        if not name:
+            return
+        if self._capturing:
+            self._stop_capture()
+        for index, remap in enumerate(self._remaps):
+            if str(remap.get('src', '')).strip().lower() == name:
+                self._list.setCurrentRow(index)
+                return
+        new = {'src': name, 'dst': '', 'mode': 'hold', 'enabled': True}
+        self._remaps.append(new)
+        self._list.addItem(self._display_name(new))
+        self._list.setCurrentRow(len(self._remaps) - 1)
+        self._update_src_btn()
 
     def _on_delete(self):
         if not (0 <= self._current_idx < len(self._remaps)):

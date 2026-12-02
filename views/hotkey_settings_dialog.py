@@ -20,7 +20,7 @@ import os
 import webbrowser
 
 from core.i18n import t, get_font, load_locale, get_lang
-from views.ui_components import SMALL_RADIUS, RECESSED_BG, segmented_row, text_on_surface
+from views.ui_components import SMALL_RADIUS, RECESSED_BG, segmented_row, text_on_surface, ui_text
 from views.color_picker_dialog import ColorPickerDialog
 from core.constants import (
     DEFAULT_HOTKEYS, get_hotkey_labels, APP_VERSION, get_app_title, APP_DIR,
@@ -297,8 +297,13 @@ class HotkeySettingsDialog(QDialog):
     defaults_reset = pyqtSignal()   # 重置默认时发出，通知主窗口重置透明度和工具栏位置
     language_changed = pyqtSignal(str)
     restart_requested = pyqtSignal()
+    feedback_unread_changed = pyqtSignal(int)   # 问题反馈页读到的「有新回复的反馈条数」
 
     SIDEBAR_W = 168
+    PAGE_COMPONENTS = 6
+    PAGE_FEEDBACK = 7
+    PAGE_PRIVACY = 8
+    PAGE_AI = 9
     CONTENT_W = 440                                # 中间内容区 (快捷键/语言页)
     LEFT_W = SIDEBAR_W + 10 + 1 + 10 + CONTENT_W   # = 551 (sidebar+spacing+divider+spacing+content)
     PADDING = 20
@@ -347,9 +352,13 @@ class HotkeySettingsDialog(QDialog):
             self._stack.removeWidget(page)
             self._stack.insertWidget(index, scroll_widget(page))
         self._stack.setCurrentIndex(current)
-        finish_dialog(self, (1280, 820), actions=actions, columns=True,
-                      guidance=("选择左侧设置分类，预览与说明帮助你确认调整效果", "Choose a category; use previews and descriptions to check your adjustments."),
+        finish_dialog(self, (1280, 820), actions=actions, columns=True, guidance=None,
                       page_actions=page_actions)
+        # 不要整条底栏: 左侧菜单到底; 有「保存 / 重置」的三页 (快捷键 0 / 光标配色 1 / 按钮配色 5)
+        # 在右边内容区底部放一行 [提示文字 … 按钮]
+        self._footer_pages = {page_index for page_index, (page, buttons) in zip((0, 1, 5), page_actions) if buttons}
+        self._relayout_actions()
+        self._select_page(self._stack.currentIndex())
         for binding in self._ui_action_filters:
             binding.sync()
         self._center_on_screen()
@@ -431,12 +440,16 @@ class HotkeySettingsDialog(QDialog):
         ll.setSpacing(0)
 
         sidebar = self._build_sidebar(fn)
+        self._sidebar_widget = sidebar
+        self._ll = ll
+        self._columns = columns
         ll.addWidget(sidebar)
         ll.addSpacing(10)
 
         sb_divider = QFrame()
         sb_divider.setFixedWidth(1)
         sb_divider.setStyleSheet("background: #444;")
+        self._sb_divider = sb_divider
         ll.addWidget(sb_divider)
         ll.addSpacing(10)
 
@@ -484,6 +497,25 @@ class HotkeySettingsDialog(QDialog):
         # 页 5: 按钮配色 (含方向盘)
         self._button_color_page = self._build_button_color_page(fn)
         self._stack.addWidget(self._button_color_page)
+
+        # 页 6: 驱动和组件 (需要另外安装 / 更新的东西, 见 views/components_page.py)
+        from views.components_page import ComponentsPage
+        self._components_page = ComponentsPage(self)
+        self._stack.addWidget(self._components_page)
+
+        # 页 7: 问题反馈 (views/feedback_page.py); 页 8: 数据与隐私 (views/privacy_page.py)
+        from views.feedback_page import FeedbackPage
+        self._feedback_page = FeedbackPage(self)
+        self._feedback_page.unread_changed.connect(self.feedback_unread_changed.emit)
+        self._stack.addWidget(self._feedback_page)
+        from views.privacy_page import PrivacyPage
+        self._privacy_page = PrivacyPage(self)
+        self._stack.addWidget(self._privacy_page)
+
+        # 页 9: AI 接入 (views/ai_page.py) — 让用户自己的 AI 助手通过 MCP 设置蛋挞
+        from views.ai_page import AiPage
+        self._ai_page = AiPage(self)
+        self._stack.addWidget(self._ai_page)
 
         ll.addWidget(self._stack)
 
@@ -547,15 +579,31 @@ class HotkeySettingsDialog(QDialog):
         v.setSpacing(6)
 
         self._sidebar_btns = []
+        # 三组, 组间细分割线: 调整使用 | 维护 | 支持与隐私
         items = [
             (t("hotkey.menu_hotkeys"), 0),
             (t("hotkey.menu_cursor"), 1),
             (t("hotkey.menu_button_colors"), 5),
             (t("hotkey.menu_language"), 2),
+            None,
+            (ui_text('驱动和组件', 'Components'), self.PAGE_COMPONENTS),
+            (ui_text('AI 接入', 'AI'), self.PAGE_AI),
             (t("hotkey.menu_log"), 3),
+            None,
+            (ui_text('问题反馈', 'Feedback'), self.PAGE_FEEDBACK),
+            (ui_text('数据与隐私', 'Privacy'), self.PAGE_PRIVACY),
             (t("hotkey.menu_about"), 4),
         ]
-        for label_text, idx in items:
+        for item in items:
+            if item is None:
+                v.addSpacing(4)
+                line = QFrame()
+                line.setFixedHeight(1)
+                line.setStyleSheet("background: #444; border: none;")
+                v.addWidget(line)
+                v.addSpacing(4)
+                continue
+            label_text, idx = item
             b = QPushButton(label_text)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFixedHeight(40)
@@ -567,8 +615,91 @@ class HotkeySettingsDialog(QDialog):
         v.addStretch()
         return sb
 
+    def open_components(self):
+        """Jump to 驱动和组件 (from 摄像头设置 → 管理)."""
+        self._select_page(self.PAGE_COMPONENTS)
+
+    def open_page(self, name):
+        """Jump to a page by name: 'components' | 'feedback' | 'privacy'."""
+        index = {'components': self.PAGE_COMPONENTS, 'feedback': self.PAGE_FEEDBACK,
+                 'privacy': self.PAGE_PRIVACY, 'ai': self.PAGE_AI}.get(name)
+        if index is not None:
+            self._select_page(index)
+
+    def _relayout_actions(self):
+        """Move the shell's footer buttons into a row under the content (right of the sidebar), with
+        the hint text, and let the sidebar run to the bottom. The shell footer itself stays hidden."""
+        from views.ui_components import guide_label
+        footer = self._ui_footer
+        footer.hide()
+        flay = footer.layout()
+        buttons = [flay.itemAt(i).widget() for i in range(flay.count())
+                   if isinstance(flay.itemAt(i).widget(), QPushButton)]
+        row_widget = QWidget()
+        row_widget.setStyleSheet('background: transparent;')
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 12, 0, 0)
+        row.setSpacing(10)
+        self._action_hint = guide_label('', '')
+        row.addWidget(self._action_hint, 1)
+        for button in buttons:
+            flay.removeWidget(button)
+            row.addWidget(button)
+        self._action_row = row_widget
+        # Sidebar + divider leave the left wrapper and span the whole body height.
+        ll = self._ll
+        ll.removeWidget(self._sidebar_widget)
+        ll.removeWidget(self._sb_divider)
+        for index in range(ll.count() - 1, -1, -1):
+            if ll.itemAt(index).spacerItem():
+                ll.takeAt(index)
+        body = self._ui_body.layout()
+        index = next(i for i in range(body.count()) if body.itemAt(i).layout() is self._columns)
+        body.takeAt(index)
+        outer = QHBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._sidebar_widget)
+        outer.addSpacing(10)
+        outer.addWidget(self._sb_divider)
+        outer.addSpacing(10)
+        content = QVBoxLayout()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(0)
+        content.addLayout(self._columns, 1)
+        content.addWidget(row_widget)
+        outer.addLayout(content, 1)
+        body.insertLayout(index, outer, 1)
+        self._side_w = self.SIDEBAR_W + 21
+
+    # 各页底部的说明: 只讲本页按钮实际做什么 (保存会一起保存所有页的改动并关闭设置)
+    ACTION_HINTS = {
+        0: ('点输入框，再点右侧按键或直接按键来设置。「保存」后生效并关闭设置。'
+            '「重置默认」把快捷键填回默认值（保存后生效），并立即恢复光标和按钮配色、透明度、缩放和运行工具栏位置。',
+            'Click a box, then click keys on the right or press them. Save applies and closes Settings. '
+            'Reset Defaults refills the default hotkeys (applied on Save) and immediately restores cursor and button colors, '
+            'opacity, scale and the run toolbar position.'),
+        1: ('点「箭头」或「圆球」卡片选择使用哪种光标，分别设置穿透开 / 关时的颜色和大小。'
+            '「重置箭头」「重置圆球」只恢复对应光标的默认样式。「保存」后生效并关闭设置。',
+            'Click the Arrow or Ball card to choose the cursor, then set its colors and size for pass-through on / off. '
+            'Each reset restores only that cursor. Save applies and closes Settings.'),
+        5: ('每组只选一个基色，填充、描边、字色等颜色自动配好。「重置该组」只恢复那一组的默认颜色。「保存」后生效并关闭设置。',
+            'Pick one base color per group; fill, outline and text colors follow automatically. '
+            '"Reset group" restores only that group. Save applies and closes Settings.'),
+    }
+
+    def _sync_footer(self):
+        row = getattr(self, '_action_row', None)
+        if row is not None and hasattr(self, '_footer_pages'):
+            index = self._stack.currentIndex()
+            row.setVisible(index in self._footer_pages)
+            hint = self.ACTION_HINTS.get(index)
+            if hint:
+                self._action_hint.setText(ui_text(*hint))
+
     def _select_page(self, idx):
         self._stack.setCurrentIndex(idx)
+        self._sync_footer()
         # 高亮选中项 (按各按钮存的 page idx 匹配, 非显示顺序)
         for page_i, b in self._sidebar_btns:
             selected = (page_i == idx)
@@ -588,12 +719,12 @@ class HotkeySettingsDialog(QDialog):
             self._right_wrapper.setVisible(idx == 0)
         # 光标(1) / 按钮配色(5) / 日志(3) / 关于(4) 页拉宽 left_wrapper 和 stack
         if hasattr(self, '_left_wrapper'):
-            if idx in (1, 3, 4, 5):
+            if idx in (1, 3, 4, 5, self.PAGE_COMPONENTS, self.PAGE_FEEDBACK, self.PAGE_PRIVACY, self.PAGE_AI):
                 self._stack.setFixedWidth(self.width() - 48 - self.SIDEBAR_W - 21)
-                self._left_wrapper.setFixedWidth(self.width() - 48)
+                self._left_wrapper.setFixedWidth(self.width() - 48 - getattr(self, '_side_w', 0))
             else:
                 self._stack.setFixedWidth(self.CONTENT_W)
-                self._left_wrapper.setFixedWidth(self.LEFT_W)
+                self._left_wrapper.setFixedWidth(self.LEFT_W - getattr(self, '_side_w', 0))
 
     # ── 快捷键页 ──
 
@@ -1949,38 +2080,9 @@ class HotkeySettingsDialog(QDialog):
         dlg.exec()
 
     def _on_check_update_clicked(self):
-        """手动检查更新: 跳过冷却。有新版→弹自更新弹窗; 否则状态栏给反馈。"""
-        from core.update_checker import UpdateChecker
-        from core.constants import APP_VERSION
-
-        self._check_update_btn.setEnabled(False)
-        self._update_status_lbl.setStyleSheet(
-            "color: #888; font-size: 12px; background: transparent;")
-        self._update_status_lbl.setText(t("about.checking"))
-
-        checker = UpdateChecker(self, force=True)
-        self._manual_update_checker = checker  # 保活引用, 防 QThread 被 GC
-
-        def _on_avail(release):
-            self._update_status_lbl.setText("")
-            self._check_update_btn.setEnabled(True)
-            from views.update_dialog import start_update_flow
-            start_update_flow(self, release)
-
-        def _on_none():
-            self._check_update_btn.setEnabled(True)
-            self._update_status_lbl.setText(t("about.up_to_date", version=APP_VERSION))
-
-        def _on_fail(_msg):
-            self._check_update_btn.setEnabled(True)
-            self._update_status_lbl.setStyleSheet(
-                "color: #F87171; font-size: 12px; background: transparent;")
-            self._update_status_lbl.setText(t("about.check_failed"))
-
-        checker.update_available.connect(_on_avail)
-        checker.no_update_available.connect(_on_none)
-        checker.check_failed.connect(_on_fail)
-        checker.start()
+        """关于蛋挞 → 检查更新: everything that updates lives in 驱动和组件 — go there and check."""
+        self._components_page.check_now()
+        self._select_page(self.PAGE_COMPONENTS)
 
     # ── 关于页 ──
 
@@ -2052,7 +2154,7 @@ class HotkeySettingsDialog(QDialog):
         v.addSpacing(6)
 
         self._update_status_lbl = QLabel("")
-        self._update_status_lbl.setStyleSheet("color: #888; font-size: 12px; background: transparent;")
+        self._update_status_lbl.setStyleSheet("color: #F59E0B; font-size: 12px; background: transparent;")
         self._update_status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         v.addWidget(self._update_status_lbl)
 

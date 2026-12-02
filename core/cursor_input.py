@@ -99,6 +99,41 @@ class _CursorInfo(ctypes.Structure):
 _user32.GetCursorInfo.argtypes = [ctypes.POINTER(_CursorInfo)]
 
 
+# ── 物理鼠标活动（摄像头辅助的「鼠标优先」）──
+# Raw Input 每个进程、每类设备只能有一个接收窗口，所以不另开监听，记在同一个 reader 里。
+# 只认 hDevice ≠ 0 的真实设备：SendInput 注入的移动（包括空气鼠标自己发的）hDevice 为 0。
+_physical_at = 0.0
+_alive_readers = set()
+# a real mouse counts as "in use" only when it really moves: this many counts within PHYSICAL_WINDOW_S
+# (or any button / wheel). A hand resting on a high-DPI mouse, or lifting off it, sends a few stray counts.
+PHYSICAL_MIN_COUNTS = 8
+PHYSICAL_WINDOW_S = 0.15
+_physical_acc = [0.0, 0]      # [window start, counts]
+
+
+def note_physical(x: int, y: int, buttons: int, absolute: bool = False, now: float | None = None):
+    """Record real-mouse input (from the Raw Input reader)."""
+    global _physical_at
+    now = time.monotonic() if now is None else now
+    if buttons & 0xFFFF or absolute:
+        _physical_at = now
+        return
+    if now - _physical_acc[0] > PHYSICAL_WINDOW_S:
+        _physical_acc[0], _physical_acc[1] = now, 0
+    _physical_acc[1] += abs(x) + abs(y)
+    if _physical_acc[1] >= PHYSICAL_MIN_COUNTS:
+        _physical_at = now
+
+
+def last_physical_mouse() -> float:
+    """time.monotonic() of the last move / button / wheel from a real mouse (0 = never)."""
+    return _physical_at
+
+
+def physical_monitor_alive() -> bool:
+    return any(r.alive for r in list(_alive_readers))
+
+
 class RawMouseReader:
     """Thread-owned message window; coalesces relative motion between UI ticks."""
 
@@ -127,9 +162,11 @@ class RawMouseReader:
         if not self._ready.wait(2) or not self.alive:
             self.stop()
             return False
+        _alive_readers.add(self)
         return True
 
     def stop(self):
+        _alive_readers.discard(self)
         self._stopping.set()
         if self._thread_id:
             _user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
@@ -199,6 +236,8 @@ class RawMouseReader:
                     header = _Header.from_buffer(self._buffer)
                     if header.type == 0:
                         mouse = _Mouse.from_buffer(self._buffer, ctypes.sizeof(_Header))
+                        if header.device and (mouse.x or mouse.y or mouse.buttons & 0xFFFF):
+                            note_physical(mouse.x, mouse.y, mouse.buttons, bool(mouse.flags & MOUSE_MOVE_ABSOLUTE))
                         wheel = (ctypes.c_short(mouse.buttons >> 16).value
                                  if mouse.buttons & 0x0400 else 0)
                         self.feed(mouse.flags, mouse.x, mouse.y, wheel)

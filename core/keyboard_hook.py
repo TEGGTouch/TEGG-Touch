@@ -99,6 +99,10 @@ _queue_lock = threading.Lock()
 # toggle 模式已锁定的键: (scan, extended) → dst
 _toggled: dict = {}
 
+# hold 目标的按住计数: dst → 当前按着、映射到它的物理键数量。
+# 区域映射里一片键共用一个目标, 手掌同时压下几个键时, 要等最后一个松开才松开目标。
+_hold_count: dict = {}
+
 # 捕获模式 (弹窗录入物理键时打开): 吞掉一切按键, 只把键名塞进 _captured
 _capture_active = False
 _captured: deque = deque(maxlen=8)
@@ -259,8 +263,11 @@ def _on_key_down(key) -> bool:
         _down[key] = {'dst': dst, 'fast': fast, 'mode': mode}
         return True
 
-    # hold
-    _press_target(dst, fast)
+    # hold: 同一目标按计数, 第一个键按下才发 down
+    count = _hold_count.get(dst, 0)
+    if count == 0:
+        _press_target(dst, fast)
+    _hold_count[dst] = count + 1
     _down[key] = {'dst': dst, 'fast': fast, 'mode': mode}
     return True
 
@@ -272,7 +279,13 @@ def _on_key_up(key) -> bool:
         # 否则原键会只按下不抬起, 在目标程序里卡住
         return False
     if held['mode'] == 'hold':
-        _release_target(held['dst'], held['fast'])
+        dst = held['dst']
+        count = _hold_count.get(dst, 1) - 1
+        if count <= 0:
+            _hold_count.pop(dst, None)
+            _release_target(dst, held['fast'])   # 最后一个键松开才松开目标
+        else:
+            _hold_count[dst] = count
     return True
 
 
@@ -299,13 +312,16 @@ def _release_target(dst: str, fast: bool):
 
 def release_all():
     """释放所有按下中的目标 —— 停止运行 / 卸载钩子 / 切 profile 时必须调用。"""
+    released = set()
     for key, held in list(_down.items()):
-        if held.get('mode') == 'hold':
+        if held.get('mode') == 'hold' and held['dst'] not in released:
+            released.add(held['dst'])          # 同一目标只松一次
             try:
                 _release_target(held['dst'], held['fast'])
             except Exception:
                 logger.exception("释放映射目标失败: %s", held.get('dst'))
     _down.clear()
+    _hold_count.clear()
     for key, dst in list(_toggled.items()):
         try:
             _release_target(dst, _is_pure_keys(dst))

@@ -144,6 +144,7 @@ class TagInput(QWidget):
             item = lay.takeAt(0)
             w = item.widget()
             if w:
+                w.hide()            # 等待 deleteLater 期间不再画出旧标签 (旧几何会盖住输入框)
                 w.deleteLater()
 
         fn = get_font()

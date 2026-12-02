@@ -1,11 +1,12 @@
 """
 TEGG Touch 蛋挞 (PyQt6) - run_toolbar.py
-运行模式工具栏 — 60px 高单行，160px 纯文字方案区域。
-保留光标、悬浮球、语音、回中、显隐、软键盘、穿透与停止入口。
+运行模式工具栏 — 两行:
+  第一行  方案名 ……… 语音控制 / 键盘辅助 / 手柄辅助 的当前状态 (右对齐, 只显示);
+  第二行  全部快捷键: 键盘辅助 光标 悬浮球 语音 回中 按键UI 软键盘 穿透 | 停止。
 """
 
 from PyQt6.QtWidgets import (
-    QWidget, QHBoxLayout, QLabel, QFrame,
+    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QFrame,
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QPixmap
@@ -20,7 +21,7 @@ from views.edit_toolbar import (
     C_AMBER, C_AMBER_D,
 )
 from views.toolbar_tip_widget import ToolbarTipWidget
-from views.ui_components import OUTER_RADIUS
+from views.ui_components import OUTER_RADIUS, ui_text
 
 # 运行工具栏专用颜色
 C_GREEN = "#176F2C"
@@ -28,15 +29,70 @@ C_GREEN_H = "#1E8E38"
 C_BLUE = "#1976D2"
 C_BLUE_H = "#2196F3"
 
-# 运行工具栏最小宽度与固定高度
+# 运行工具栏最小宽度与固定高度 (两行: 状态行 + 快捷键行)
 RUN_W = 1070
-RUN_H = 60
-RUN_PROFILE_W = 160
+RUN_H = 106
+RUN_PROFILE_W = 360
 RUN_BOTTOM_MARGIN = 50
+
+C_ON = C_GREEN_H      # 状态圆点 + 文字: 启用 (按钮绿, 不用亮绿)
+C_OFF = "#666666"
+C_OFF_TEXT = "#888888"  # 未启用文字: 灰
+
+
+class _RunStatus(QWidget):
+    """第一行右侧的一项状态: 名称 [模式] ● 启用/未启用。只显示, 不可点。"""
+
+    def __init__(self, name, fn, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(5)
+        self._name = QLabel(name)
+        self._name.setFont(_make_font(fn, 13))
+        self._name.setStyleSheet("color: #9A9A9A; background: transparent;")
+        lay.addWidget(self._name)
+        self._mode = QLabel()
+        self._mode.setFont(_make_font(fn, 13))
+        self._mode.setStyleSheet("color: #E0E0E0; background: transparent;")
+        self._mode.hide()
+        lay.addWidget(self._mode)
+        lay.addSpacing(2)
+        self._dot = QLabel("\u25CF")
+        self._dot.setFont(_make_font(fn, 16))
+        lay.addWidget(self._dot)
+        self._state = QLabel()
+        self._state.setFont(_make_font(fn, 13, bold=True))
+        lay.addWidget(self._state)
+        self.on = None
+        self.set_state(False)
+
+    def set_state(self, on: bool, mode: str | None = None):
+        self.on = bool(on)
+        self._mode.setText(mode or "")
+        self._mode.setVisible(bool(mode))
+        self._dot.setStyleSheet(f"color: {C_ON if on else C_OFF}; background: transparent;")
+        self._state.setText(ui_text("启用", "On") if on else ui_text("未启用", "Off"))
+        self._state.setStyleSheet(
+            f"color: {C_ON if on else C_OFF_TEXT}; background: transparent;")
+
+    def text(self) -> str:
+        parts = [self._name.text(), self._mode.text() if self._mode.isVisible() else "", self._state.text()]
+        return " ".join(p for p in parts if p)
+
+
+class _StatusSep(QWidget):
+    """状态项之间的细竖线"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(1, 14)
+        self.setStyleSheet("background: #444;")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
 
 class RunToolbar(QWidget):
-    """运行模式工具栏 — 匹配原版单行布局"""
+    """运行模式工具栏 — 状态行 + 快捷键行"""
 
     stop_clicked = pyqtSignal()
     voice_toggle_clicked = pyqtSignal()
@@ -46,6 +102,7 @@ class RunToolbar(QWidget):
     pt_clicked = pyqtSignal(str)
     collapse_clicked = pyqtSignal()
     cursor_toggle_clicked = pyqtSignal()  # 切换自绘光标显隐
+    key_remap_clicked = pyqtSignal()      # 键盘辅助 [F2] 临时开关
     moved = pyqtSignal()  # 工具栏被拖拽移动时发出，用于同步软键盘位置
     position_changed = pyqtSignal(int, int)  # 拖拽结束后发出 (x, y)，用于持久化
 
@@ -85,6 +142,7 @@ class RunToolbar(QWidget):
         except Exception:
             pass
 
+        _K_REMAP = hotkeys.get('key_remap', 'F2').upper()
         _K_CURSOR = hotkeys.get('cursor', 'F3').upper()
         _K_COLLAPSE = hotkeys.get('collapse', 'F4').upper()
         _K_VOICE = hotkeys.get('voice', 'F5').upper()
@@ -117,31 +175,65 @@ class RunToolbar(QWidget):
         """)
         outer.addWidget(container)
 
-        row = QHBoxLayout(container)
-        row.setContentsMargins(0, 10, 10, 10)
-        row.setSpacing(10)
+        body = QHBoxLayout(container)
+        body.setContentsMargins(0, 10, 10, 10)
+        body.setSpacing(10)
 
-        # ── 1. 拖拽把手 ──
-        row.addWidget(_DragHandle())
+        # ── 拖拽把手 (贯穿两行) ──
+        body.addWidget(_DragHandle())
 
-        # ── 2. 方案名称：与按钮同字号，纯文字显示更多信息 ──
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(8)
+        body.addLayout(col, 1)
+
+        # ── 第一行: 方案名 | ……… | 语音控制 · 键盘辅助 · 手柄辅助 (只显示状态) ──
+        info = QHBoxLayout()
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(14)
         self._profile_lbl = QLabel()
-        self._profile_lbl.setFont(_make_font(fn, 14))
-        self._profile_lbl.setStyleSheet("color: #AAA; background: transparent;")
+        self._profile_lbl.setFont(_make_font(fn, 14, bold=True))
+        self._profile_lbl.setStyleSheet("color: #DDD; background: transparent;")
         self._profile_lbl.setFixedWidth(RUN_PROFILE_W)
-        row.addWidget(self._profile_lbl)
+        info.addWidget(self._profile_lbl)
+        info.addStretch()
+        self._voice_status = _RunStatus(ui_text('语音控制', 'Voice Control'), fn)
+        self._kb_status = _RunStatus(ui_text('键盘辅助', 'Keyboard Assist'), fn)
+        self._gp_status = _RunStatus(ui_text('手柄辅助', 'Gamepad Assist'), fn)
+        self._cam_status = _RunStatus(ui_text('摄像头辅助', 'Camera Assist'), fn)
+        for i, status in enumerate((self._voice_status, self._kb_status, self._gp_status, self._cam_status)):
+            if i:
+                info.addWidget(_StatusSep())
+            info.addWidget(status)
+        col.addLayout(info)
 
-        # 弹簧 → 将所有按钮推到右侧
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background: #3A3A3A;")
+        col.addWidget(line)
+
+        # ── 第二行: 整行快捷键 (右对齐, 10px 间距) ──
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        col.addLayout(row)
         row.addStretch()
 
-        # ── 右侧按钮区 (右对齐, 10px间距) ──
-
-        # 分隔线
-        row.addWidget(_VSep())
+        # 键盘辅助 [F2] (开: 绿 / 关: 灰)
+        self._kb_btn = _IconTextBtn(
+            "\uE8AB", "\u21C4",
+            ui_text(f'键盘辅助 [{_K_REMAP}]', f'Keyboard Assist [{_K_REMAP}]'),
+            C_GRAY, C_GRAY_H)
+        self._kb_btn.setToolTip(ui_text('运行中临时开关键盘辅助（单键 / 区域映射）；要正常打字时按一下放行原键',
+                                        'Turn Keyboard Assist (key / zone remap) on or off while running; '
+                                        'press it when you need to type normally'))
+        self._install_tip(self._kb_btn)
+        self._kb_btn.clicked.connect(self.key_remap_clicked.emit)
+        row.addWidget(self._kb_btn)
 
         # 光标 [F3] (眼睛图标; 隐藏时琥珀高亮+闭眼)
         self._cursor_btn = _IconTextBtn(
-            "", "\U0001F441",
+            "\uED1A", "\U0001F441",
             t("run.cursor", key=_K_CURSOR),
             C_GRAY, C_GRAY_H)
         self._cursor_btn.setToolTip(t("tooltip.cursor"))
@@ -151,7 +243,7 @@ class RunToolbar(QWidget):
 
         # 悬浮球 [F4] (激活后变琥珀色)
         self._collapse_btn = _IconTextBtn(
-            "", "⤓",
+            "\uE944", "\u2913",
             t("run.collapse", key=_K_COLLAPSE),
             C_GRAY, C_GRAY_H)
         self._collapse_btn.setToolTip(t("tooltip.collapse"))
@@ -179,7 +271,7 @@ class RunToolbar(QWidget):
         self._ac_btn.clicked.connect(self.auto_center_clicked.emit)
         row.addWidget(self._ac_btn)
 
-        # 隐藏/显示 [F7] (统一文案)
+        # 按键UI [F7] (隐藏/显示全部虚拟按键)
         self._vis_btn = _IconTextBtn(
             "\uED1A", "\U0001F441",
             t("run.toggle_vis", key=_K_VIS),
@@ -222,6 +314,10 @@ class RunToolbar(QWidget):
         stop_btn.clicked.connect(self.stop_clicked.emit)
         row.addWidget(stop_btn)
 
+        self.update_voice_state(False)
+        self.update_key_remap_state(False)
+        self.update_gamepad_assist_state(False)
+
     # ── 穿透循环 ──────────────────────────────────────────────
 
     def _cycle_pt(self):
@@ -233,13 +329,33 @@ class RunToolbar(QWidget):
     # ── 状态更新 (外部调用) ──────────────────────────────────
 
     def update_voice_state(self, enabled: bool):
-        """语音开关状态变化 → 更新按钮颜色"""
+        """语音开关状态变化 → 更新按钮颜色 + 第一行状态"""
+        self._voice_status.set_state(enabled)
         if enabled:
             self._voice_btn.set_colors(C_GREEN, C_GREEN_H)
             self._voice_btn.set_icon_text("\uE720", "\U0001F3A4")
         else:
             self._voice_btn.set_colors(C_GRAY, C_GRAY_H)
             self._voice_btn.set_icon_text("\uE720", "\U0001F3A4")
+
+    def update_key_remap_state(self, enabled: bool, mode: str | None = None):
+        """键盘辅助: 第一行显示模式 + 启用/未启用; F2 按钮开为绿色。
+        mode: 'single' 单键模式 / 'zone' 区域模式 / None 不显示模式。"""
+        if mode is not None:
+            self._kb_mode = mode
+        mode = getattr(self, '_kb_mode', None)
+        mode_text = {'single': ui_text('单键模式', 'Single key'),
+                     'zone': ui_text('区域模式', 'Zone')}.get(mode)
+        self._kb_status.set_state(enabled, mode_text)
+        self._kb_btn.set_colors(*((C_GREEN, C_GREEN_H) if enabled else (C_GRAY, C_GRAY_H)))
+
+    def update_gamepad_assist_state(self, enabled: bool):
+        """手柄辅助: 本次运行是否真正在工作 (方案启用 + 驱动就绪 + 启动成功)。"""
+        self._gp_status.set_state(enabled)
+
+    def update_camera_assist_state(self, enabled: bool):
+        """摄像头辅助: 本次运行是否真正在工作 (方案启用 + 组件已装 + 摄像头打开)。"""
+        self._cam_status.set_state(enabled)
 
     def update_auto_center(self, enabled):
         self._auto_center = enabled
@@ -253,7 +369,7 @@ class RunToolbar(QWidget):
 
     def update_buttons_visibility(self, hidden):
         self._buttons_hidden = hidden
-        # 仅切换icon，文案统一为 "隐藏/显示 [F7]"
+        # 仅切换icon，文案统一为 "按键UI [F7]"
         if hidden:
             self._vis_btn.set_icon_text("\uE7B3", "\U0001F648")
         else:
@@ -326,7 +442,7 @@ class RunToolbar(QWidget):
         screen = _ps.geometry() if _ps else QRect(0, 0, 1920, 1080)
         self.adjustSize()
         w = min(max(RUN_W, self.minimumSizeHint().width()), screen.width() - 40)
-        h = self.sizeHint().height()
+        h = max(RUN_H, self.sizeHint().height())
         x = (screen.width() - w) // 2
         y = screen.height() - h - RUN_BOTTOM_MARGIN
         self.setGeometry(x, y, w, h)
@@ -340,7 +456,7 @@ class RunToolbar(QWidget):
             screen = _ps.geometry() if _ps else QRect(0, 0, 1920, 1080)
             self.adjustSize()
             w = min(max(RUN_W, self.minimumSizeHint().width()), screen.width() - 40)
-            h = self.sizeHint().height()
+            h = max(RUN_H, self.sizeHint().height())
             # 确保在屏幕范围内
             x = max(0, min(x, screen.width() - w))
             y = max(0, min(y, screen.height() - h))
@@ -413,7 +529,7 @@ class CollapsedBubble(QWidget):
     stop_requested = pyqtSignal()
     moved = pyqtSignal(int, int)         # 拖拽结束后发出 (x, y)
 
-    SIZE = RUN_H
+    SIZE = 60             # 固定原尺寸 (不随两行工具栏变高)
     DRAG_THRESHOLD = 4    # 鼠标移动 >4px 才视为拖拽, 否则当点击
 
     def __init__(self, parent=None):

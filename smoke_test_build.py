@@ -39,6 +39,10 @@ REQUIRED_PATHS = [
      'vgamepad ViGEmClient DLL (x64)'),
     ('internal', 'vgamepad/win/vigem/install/x64/ViGEmBusSetup_x64.msi',
      'vgamepad ViGEmBus 安装包 (x64)'),
+    # 摄像头辅助: Qt Multimedia + Windows 后端插件 (FFmpeg 后端在 spec 里刻意去掉)
+    ('internal', 'PyQt6/QtMultimedia.pyd', 'PyQt6 QtMultimedia 模块'),
+    ('internal', 'PyQt6/Qt6/bin/Qt6Multimedia.dll', 'Qt6Multimedia DLL'),
+    ('internal', 'PyQt6/Qt6/plugins/multimedia/windowsmediaplugin.dll', 'Qt 多媒体 Windows 后端插件'),
     # 项目自带资源 (build.bat copy 到 dist 根, 不在 _internal/)
     ('dist', 'assets/icon.ico', 'app 图标'),
     ('dist', 'assets/wheel_stroke.svg', '方向盘 SVG (stroke)'),

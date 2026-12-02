@@ -59,7 +59,8 @@ if sys.platform == 'win32':
     _INFINITE = 0xFFFFFFFF
 
 
-def _run_elevated_wait(path: str, args: str, timeout_ms: int = 180000) -> tuple[int, str]:
+def _run_elevated_wait(path: str, args: str, timeout_ms: int = 180000,
+                       show: int = 1) -> tuple[int, str]:
     """以管理员身份 (UAC) 启动 path 并等待退出。返回 (returncode, 错误描述)。
 
     returncode = -1 表示启动本身失败 (UAC 拒绝 / 系统错误)。
@@ -73,7 +74,7 @@ def _run_elevated_wait(path: str, args: str, timeout_ms: int = 180000) -> tuple[
     sei.lpVerb = "runas"
     sei.lpFile = path
     sei.lpParameters = args
-    sei.nShow = 1  # SW_SHOWNORMAL — bootstrapper 自己决定显示与否
+    sei.nShow = show  # 1=SW_SHOWNORMAL (bootstrapper 自己决定显示与否); 0=SW_HIDE (静默批处理)
     shell32 = ctypes.windll.shell32
     shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
     shell32.ShellExecuteExW.restype = ctypes.c_int

@@ -131,6 +131,10 @@ class RunController(QObject):
     key_remap_state_changed = pyqtSignal(bool)  # 键盘映射总开关状态
     request_profile_switch = pyqtSignal(object, str)
     moba_lock_changed = pyqtSignal(object)  # MOBA 施法锁定: 锁定的 item | None(解除)
+    gamepad_assist_message = pyqtSignal(str)  # 手柄辅助输入无法启动的原因 (界面提示用)
+    gamepad_assist_state_changed = pyqtSignal(bool)  # 手柄辅助输入是否正在工作 (运行工具栏状态)
+    camera_assist_message = pyqtSignal(str)   # 摄像头辅助无法启动 / 摄像头出错的原因 (界面提示用)
+    camera_assist_state_changed = pyqtSignal(bool)  # 摄像头辅助是否正在工作 (运行工具栏状态)
 
     def __init__(self, scene, window, cursor_input=None):
         super().__init__()
@@ -145,6 +149,11 @@ class RunController(QObject):
         self._switch_hover_guard = None
         # MOBA 施法锁定: (item, deadline) | None。锁定期间所有按钮不响应, 点击全部交给游戏
         self._moba_lock = None
+        # 手柄辅助输入 (真手柄 → 虚拟手柄/动作); 只在运行模式且方案启用时存在
+        self._gp_assist = None
+        self._gp_replug_hinted = set()   # foreground PIDs already told to re-plug the controller
+        # 摄像头辅助 (摄像头 → 手 → 按键 / 指针 / 左摇杆); 只在运行模式且方案启用时存在
+        self._cam_assist = None
         self._prev_esc = False
         self._profile_epoch = 0
         self._macro_lock = threading.RLock()
@@ -296,10 +305,13 @@ class RunController(QObject):
 
         # 键盘映射: 现扫当前 profile 的 key_remaps, 有才装钩子
         self._start_key_remap()
+        self._start_gamepad_assist()
 
         if self._owns_cursor_input and self._window is not None:
             self.cursor_input.start(QRect(self._window.mapToGlobal(QPoint(0, 0)),
                                           self._window.size()))
+        # 摄像头辅助放在光标监听之后: 物理鼠标监听复用同一个 Raw Input reader
+        self._start_camera_assist()
         self._timer.start()
 
         # 启动语音引擎
@@ -312,7 +324,12 @@ class RunController(QObject):
         except Exception:
             config = {}
         remaps = (config or {}).get('key_remaps') or []
-        enabled = (config or {}).get('key_remap_enabled', True)
+        if (config or {}).get('key_remap_mode') == 'zone':
+            # 区域映射模式: 只用区域 (F1~F12 与快捷键在 zones_to_remaps 里已排除)
+            from core.key_zones import zones_to_remaps
+            remaps = zones_to_remaps((config or {}).get('key_zones'))
+        # 「我的键盘」里选中的模式即启用; 不再有单独的持久化开关 (F2 仍可在运行时临时关闭)
+        enabled = True
         # 蛋挞自己的快捷键 (F2~F12) 不允许被映射吞掉 —— 否则一旦映射了 F12,
         # 就再也退不出运行模式, 也关不掉映射本身。
         reserved = {str(v).strip().lower() for k, v in (self._hotkeys or {}).items()
@@ -330,6 +347,7 @@ class RunController(QObject):
             self.key_remap_state_changed.emit(keyboard_hook.is_enabled())
         else:
             keyboard_hook.uninstall_hook()
+            self.key_remap_state_changed.emit(False)
 
     def toggle_key_remap(self):
         """总开关 (F2 / 运行工具栏)。无映射时不做任何事。"""
@@ -339,12 +357,174 @@ class RunController(QObject):
         self.key_remap_state_changed.emit(keyboard_hook.is_enabled())
 
     def _profile_uses_gamepad(self) -> bool:
-        """现扫当前 profile 配置, 判断是否存在任何手柄触发。见 _config_uses_gamepad。"""
+        """现扫当前 profile 配置, 判断是否存在任何手柄触发。见 _config_uses_gamepad。
+        手柄辅助输入启用时一定要虚拟手柄; 未启用时其映射表里的 gp: 不算。"""
         try:
             config = self._scene.get_config() if hasattr(self._scene, 'get_config') else {}
         except Exception:
             return False
-        return _config_uses_gamepad(config or {})
+        config = dict(config or {})
+        from engine.gamepad_assist_runtime import GamepadAssistRuntime
+        if GamepadAssistRuntime.wanted(config.pop('gamepad_mapping', None)):
+            return True
+        # 摄像头辅助: 只有启用时它的左摇杆输出 / gp: 目标才算
+        from engine.camera_mapper import uses_gamepad as camera_uses_gamepad
+        if camera_uses_gamepad(config.pop('camera_assist', None)):
+            return True
+        return _config_uses_gamepad(config)
+
+    # ── 手柄辅助输入 ──
+
+    def _start_gamepad_assist(self):
+        """方案启用 + 两个驱动就绪时启动: 隐藏真手柄, 映射到虚拟手柄。"""
+        self._stop_gamepad_assist()
+        try:
+            config = self._scene.get_config() if hasattr(self._scene, 'get_config') else {}
+        except Exception:
+            config = {}
+        from engine.gamepad_assist_runtime import GamepadAssistRuntime
+        mapping = (config or {}).get('gamepad_mapping')
+        if not GamepadAssistRuntime.wanted(mapping):
+            return
+        from core import gamepad_assist
+        if gamepad_assist.overall(gamepad_assist.driver_status()) != 'ready':
+            self.gamepad_assist_message.emit('drivers')
+            return
+        runtime = GamepadAssistRuntime(mapping, GamepadEngine.get())
+        try:
+            ok, message = runtime.start()
+        except Exception as e:
+            logger.exception("手柄辅助输入启动失败")
+            ok, message = False, str(e)
+        if not ok:
+            runtime.stop()
+            logger.warning("手柄辅助输入未启动: %s", message)
+            self.gamepad_assist_message.emit('failed')
+            return
+        self._gp_assist = runtime
+        self.gamepad_assist_state_changed.emit(True)
+        self._hint_replug(runtime)
+
+    def _hint_replug(self, runtime):
+        """HidHide only blocks new opens: a game opened before run mode still reads the real
+        controller (stick turns the camera and fires the mapping). Restarting the pad from
+        software does not work (the game vetoes it, 2026-12-01), so ask for a re-plug —
+        once per foreground process, so re-entering run mode over the same game stays quiet."""
+        if not getattr(runtime, 'hidden_count', 0):
+            return
+        from core.focus_debug import get_foreground_pid
+        pid = get_foreground_pid()
+        if pid in self._gp_replug_hinted:
+            return
+        self._gp_replug_hinted.add(pid)
+        self.gamepad_assist_message.emit('replug')
+
+    @property
+    def gamepad_assist_active(self) -> bool:
+        return self._gp_assist is not None
+
+    @property
+    def key_remap_active(self) -> bool:
+        """键盘辅助是否正在生效 (有映射且没被 F2 临时关闭)。"""
+        return keyboard_hook.has_remaps() and keyboard_hook.is_enabled()
+
+    def _stop_gamepad_assist(self):
+        runtime, self._gp_assist = self._gp_assist, None
+        if runtime is None:
+            return
+        self.gamepad_assist_state_changed.emit(False)
+        try:
+            for action, edge in runtime.stop():
+                self._smart_trigger(action, edge)
+        except Exception:
+            logger.exception("手柄辅助输入停止失败")
+
+    def _poll_gamepad_assist(self):
+        if self._gp_assist is None:
+            return
+        try:
+            for action, edge in self._gp_assist.tick():
+                self._smart_trigger(action, edge)
+        except Exception:
+            logger.exception("手柄辅助输入帧处理失败, 已停止")
+            self._stop_gamepad_assist()
+
+    # ── 摄像头辅助 ──
+
+    def _start_camera_assist(self):
+        """方案启用 + 补充包已装时启动; 切换方案时摄像头保持打开, 只换映射。"""
+        try:
+            config = self._scene.get_config() if hasattr(self._scene, 'get_config') else {}
+        except Exception:
+            config = {}
+        from engine.camera_assist_runtime import CameraAssistRuntime
+        settings = (config or {}).get('camera_assist')
+        if not CameraAssistRuntime.wanted(settings):
+            self._stop_camera_assist()
+            return
+        if self._cam_assist is not None:
+            for action, edge in self._cam_assist.reconfigure(settings):
+                self._smart_trigger(action, edge)
+            self._cam_assist.engine = GamepadEngine.get() if self._gp_enabled else None
+            return
+        screen = self._window.screen() if self._window is not None and hasattr(self._window, 'screen') else None
+        height = screen.geometry().height() if screen is not None else 1080
+        runtime = CameraAssistRuntime(settings, GamepadEngine.get() if self._gp_enabled else None,
+                                      screen_height=height,
+                                      on_error=lambda m: self.camera_assist_message.emit('camera-error'))
+        try:
+            ok, message = runtime.start()
+        except Exception as e:
+            logger.exception("摄像头辅助启动失败")
+            ok, message = False, str(e)
+        if not ok:
+            runtime.stop()
+            logger.warning("摄像头辅助未启动: %s", message)
+            reason = 'addon' if message.startswith('addon-missing') else (
+                'camera' if message == 'camera' else 'failed')
+            self.camera_assist_message.emit(reason)
+            return
+        self._cam_assist = runtime
+        self.camera_assist_state_changed.emit(True)
+
+    @property
+    def camera_assist_active(self) -> bool:
+        return self._cam_assist is not None
+
+    @property
+    def camera_assist_runtime(self):
+        return self._cam_assist
+
+    def _release_camera_assist(self):
+        """切换方案前: 松开摄像头辅助按住的键, 摄像头保持打开。"""
+        if self._cam_assist is None:
+            return
+        try:
+            for action, edge in self._cam_assist.release():
+                self._smart_trigger(action, edge)
+        except Exception:
+            logger.exception("摄像头辅助释放按键失败")
+
+    def _stop_camera_assist(self):
+        runtime, self._cam_assist = self._cam_assist, None
+        if runtime is None:
+            return
+        self.camera_assist_state_changed.emit(False)
+        try:
+            for action, edge in runtime.stop():
+                self._smart_trigger(action, edge)
+        except Exception:
+            logger.exception("摄像头辅助停止失败")
+
+    def _poll_camera_assist(self):
+        if self._cam_assist is None:
+            return
+        try:
+            for action, edge in self._cam_assist.tick():
+                self._smart_trigger(action, edge)
+        except Exception:
+            logger.exception("摄像头辅助帧处理失败, 已停止")
+            self._stop_camera_assist()
 
     def stop(self):
         """退出运行模式"""
@@ -355,6 +535,8 @@ class RunController(QObject):
         self._profile_request_pending = False
         self._switch_hover_guard = None
         self._end_moba_lock(absorb=False)
+        self._stop_gamepad_assist()
+        self._stop_camera_assist()
         self._timer.stop()
         if self._owns_cursor_input:
             self.cursor_input.stop()
@@ -492,6 +674,11 @@ class RunController(QObject):
         # 1b. 键盘映射的慢路径事件 (宏/手柄/鼠标/应用/回中; 纯键盘键已在钩子内直发)
         for dst, act in keyboard_hook.poll_events():
             self._smart_trigger(dst, act)
+
+        # 1b'. 手柄辅助输入: 与鼠标无关, 指针界面 / MOBA 锁定期间照常工作
+        self._poll_gamepad_assist()
+        # 1b''. 摄像头辅助: 同上
+        self._poll_camera_assist()
 
         if self._pointer_ui_active:
             poll_wheel_events()
@@ -1069,6 +1256,8 @@ class RunController(QObject):
             self._stop_voice()
             keyboard_hook.uninstall_hook()
             keyboard_hook.poll_events()
+            self._stop_gamepad_assist()
+            self._release_camera_assist()
             self._reset_pointer_actions()
             release_all_keys()
             for button in tuple(self._synthetic_mouse_held):
@@ -1089,6 +1278,8 @@ class RunController(QObject):
             else:
                 GamepadEngine.shutdown_singleton()
             self._start_key_remap()
+            self._start_gamepad_assist()
+            self._start_camera_assist()
             self._start_voice(voice_config)
         finally:
             self._profile_transition = False

@@ -35,3 +35,6 @@ pack_release_oss.bat
 
 # Yunxiao source / released-binary archive
 /teggtouch-desktop-archive.tar.gz
+
+# 摄像头辅助：开发用的识别组件（补充包内容，不进 git）
+.addons-dev/

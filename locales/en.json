@@ -137,7 +137,7 @@
     "auto_center": "AC [{key}]",
     "hide_buttons": "Hide [{key}]",
     "show_buttons": "Show [{key}]",
-    "toggle_vis": "Buttons [{key}]",
+    "toggle_vis": "Button UI [{key}]",
     "soft_keyboard": "KB [{key}]",
     "pt_on": "PT ON [{key}]",
     "pt_off": "PT OFF [{key}]",
@@ -243,7 +243,7 @@
     "bc_base": "Base color",
     "bc_reset": "Reset group",
     "bc_wheel": "Steering Wheel",
-    "key_remap": "Key Remap Toggle",
+    "key_remap": "Keyboard Assist Toggle",
     "desc_key_remap": "Turn the whole key-remap set on/off while running; press it when you need to type normally"
   },
   "editor": {
@@ -632,7 +632,7 @@
     "empty": "No targets"
   },
   "key_remap": {
-    "title": "Key Remap",
+    "title": "Single-Key Remap",
     "tip": "In run mode, turn physical keys into other actions: swap keys (A→D), act as gamepad buttons, click the mouse, run macros, launch apps, or re-center the cursor. Stored per profile.",
     "enable": "Enable key remap",
     "add": "＋ Add mapping",

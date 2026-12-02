@@ -88,7 +88,7 @@
     "center_wheel": "中心轮盘",
     "start_icon": "▶ 启动",
     "profile_prefix": "方案：",
-    "key_remap": "键盘映射"
+    "key_remap": "单键映射"
   },
   "gp_install": {
     "detecting_title": "正在检测手柄驱动…",
@@ -137,7 +137,7 @@
     "auto_center": "回中 [{key}]",
     "hide_buttons": "隐藏按键 [{key}]",
     "show_buttons": "显示按键 [{key}]",
-    "toggle_vis": "按键 [{key}]",
+    "toggle_vis": "按键UI [{key}]",
     "soft_keyboard": "软键盘 [{key}]",
     "pt_on": "穿透ON [{key}]",
     "pt_off": "穿透OFF [{key}]",
@@ -243,7 +243,7 @@
     "bc_base": "基色",
     "bc_reset": "重置该组",
     "bc_wheel": "方向盘",
-    "key_remap": "键盘映射开关",
+    "key_remap": "键盘辅助开关",
     "desc_key_remap": "运行中一键开关整套键盘映射；临时要打字时按一下放行原键"
   },
   "editor": {
@@ -632,7 +632,7 @@
     "empty": "无可回中目标"
   },
   "key_remap": {
-    "title": "键盘映射",
+    "title": "单键映射",
     "tip": "运行模式下把物理键盘的按键改成别的动作：可以换键（A→D）、当手柄键用、点鼠标、跑宏、启动应用或光标回中。每个方案各存一套。",
     "enable": "启用键盘映射",
     "add": "＋ 新增映射",

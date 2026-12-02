@@ -82,7 +82,7 @@
 ## 分支与基线
 
 - 分支：`feature/ui-inputegg`，基于本地 `main`，基线提交 `2b91464`。
-- 独立工作目录：`D:\VibeCoding\TEGGTouch\TEGGTouch-UI`。
+- 独立工作目录：`C:\VibeCoding\TEGGTouch\TEGGTouch-UI`。
 - 原目录继续停留在 `feature/mouse-input-isolation`，保留现有工作。
 - 本轮不推送、合并或发布。
 

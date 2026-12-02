@@ -142,7 +142,7 @@ Log "source dir: $Src"
 SetStatus "正在替换文件..."
 $RoboArgs = @(
     ('"' + $Src + '"'), ('"' + $InstallDir + '"'), "/E",
-    "/XD", "profiles", "settings", "logs",
+    "/XD", "profiles", "settings", "logs", "addons",
     "/XF", "config.json", "config.json.bak",
     "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
     "/R:2", "/W:2"

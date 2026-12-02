@@ -4,6 +4,9 @@ TEGG Touch 蛋挞 (PyQt6) - Entry Point
 
 import sys
 import os
+import time
+
+_T0 = time.time()
 import json
 import logging
 
@@ -14,6 +17,11 @@ if getattr(sys, 'frozen', False):
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(_APP_DIR)
+
+# 给用户自己的 AI agent 用的 MCP 服务 (stdio): 不开界面、不写会话日志, 见 core/mcp_server.py
+if '--mcp' in sys.argv:
+    from core.mcp_server import main as _mcp_main
+    sys.exit(_mcp_main())
 
 # 日志系统 (按会话归档 + UTF-8 + 环境头 + 异常钩子)
 from core.log_setup import setup_logging, install_excepthook
@@ -91,6 +99,16 @@ def _check_for_updates(parent):
 
 
 
+def _start_telemetry(window):
+    try:
+        from core import telemetry
+        telemetry.start(startup_ms=int((time.time() - _T0) * 1000) - 1500)
+        from views.telemetry_notice import maybe_show
+        window._telemetry_notice = maybe_show(window, lambda: window._open_hotkey_settings(page='privacy'))
+    except Exception:
+        logger.exception("使用统计启动失败")
+
+
 def _restart_process():
     """按当前运行方式重新启动: 打包版启动 exe, 源码版用同一解释器运行 main.py。"""
     import subprocess
@@ -135,14 +153,31 @@ def main():
         from core.shadow_helper import install_global_dialog_shadow
         install_global_dialog_shadow(app)
 
+        # 补充包: 完成上次标记的卸载, 清掉中断安装留下的临时目录 (必须在加载任何补充包之前)
+        try:
+            from core import addons
+            addons.cleanup_pending()
+        except Exception:
+            logging.getLogger(__name__).exception("清理补充包残留失败")
+
         window = OverlayWindow()
         window.show()
+
+        # 本机通道: 让 `--mcp` 进程把 agent 的修改交给正在运行的蛋挞 (立即生效、可截图)
+        try:
+            from core.mcp_bridge import McpBridge
+            window._mcp_bridge = McpBridge(window)
+        except Exception:
+            logger.exception("MCP 通道启动失败")
 
         # 新版首启: 检测更新完成标记, 告知用户程序位置 (就地更新不改文件夹名)
         QTimer.singleShot(900, lambda: _show_post_update_notice(window))
 
         # 启动 3 秒后检查更新（避免阻塞启动流程）
         QTimer.singleShot(3000, lambda: _check_for_updates(window))
+
+        # 匿名使用统计 (默认开启, 设置 → 数据与隐私 可关) + 第一次的说明
+        QTimer.singleShot(1500, lambda: _start_telemetry(window))
 
         code = app.exec()
         if app.property('restart_requested'):

@@ -138,6 +138,8 @@ class GamepadInstallDialog(QDialog):
             "color: #CCC; background: transparent; border: none;")
         self._body_lbl.setWordWrap(True)
         v.addWidget(self._body_lbl)
+        from views.components_page import manage_link
+        v.addWidget(manage_link(self), 0, Qt.AlignmentFlag.AlignLeft)
 
         # 进度条 (默认隐藏)
         self._bar = QProgressBar()

@@ -46,6 +46,8 @@ set OUT=dist\TEGGTouch
 :: 资源文件 (只读)
 xcopy /E /I /Y "assets"  "%OUT%\assets"  >nul
 xcopy /E /I /Y "locales" "%OUT%\locales" >nul
+:: AI 接入: 给用户 AI 软件安装的技能 (设置 → AI 接入 → 安装技能)
+xcopy /E /I /Y "skills"  "%OUT%\skills"  >nul
 
 :: 语音模型 (用户可管理)
 xcopy /E /I /Y "models\vosk" "%OUT%\models\vosk" >nul
@@ -77,6 +79,8 @@ if errorlevel 1 (
     exit /b 1
 )
 echo      - TEGGTouch.exe
+if exist "%OUT%\TEGGTouch-mcp.exe" (echo      - TEGGTouch-mcp.exe √) else (echo      - TEGGTouch-mcp.exe ✗)
+if exist "%OUT%\skills"         (echo      - skills         √) else (echo      - skills         ✗)
 if exist "%OUT%\locales"        (echo      - locales        √) else (echo      - locales        ✗)
 if exist "%OUT%\assets"         (echo      - assets         √) else (echo      - assets         ✗)
 if exist "%OUT%\settings"       (echo      - settings       √) else (echo      - settings       ✗)

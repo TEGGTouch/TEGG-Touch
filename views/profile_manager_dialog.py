@@ -582,122 +582,34 @@ def _make_button_row(name: str, actions: list) -> QWidget:
 #  方案复制 — 分类选择 + 新建/覆盖到已有
 # ═══════════════════════════════════════════════════════════════
 
-_CAT_KB = 'kb'
-_CAT_GP = 'gp'
-_CAT_VOICE = 'voice'
-_CAT_GLOBAL = 'global'
-_ALL_CATEGORIES = (_CAT_KB, _CAT_GP, _CAT_VOICE, _CAT_GLOBAL)
+from core import profile_merge
+
+_CAT_KB, _CAT_GP, _CAT_VOICE = profile_merge.KB, profile_merge.GP, profile_merge.VOICE
+_CAT_REMAP, _CAT_PAD, _CAT_CAM = profile_merge.REMAP, profile_merge.PAD, profile_merge.CAM
+_CAT_GLOBAL = profile_merge.GLOBAL
+_ALL_CATEGORIES = profile_merge.ALL
 _CAT_LABELS = {
-    _CAT_KB: ('键盘按键', 'Keyboard Keys'),
-    _CAT_GP: ('手柄按钮', 'Gamepad Buttons'),
-    _CAT_VOICE: ('语音指令', 'Voice Commands'),
-    _CAT_GLOBAL: ('全局参数', 'Global Settings'),
+    _CAT_KB: ('虚拟按键（键盘）', 'Virtual keys (keyboard)'),
+    _CAT_GP: ('虚拟按键（手柄）', 'Virtual keys (gamepad)'),
+    _CAT_VOICE: ('语音指令', 'Voice commands'),
+    _CAT_REMAP: ('键盘辅助输入', 'Keyboard Assist'),
+    _CAT_PAD: ('手柄辅助输入', 'Gamepad Assist'),
+    _CAT_CAM: ('摄像头辅助', 'Camera Assist'),
+    _CAT_GLOBAL: ('全局参数', 'Global settings'),
 }
+# 详情页分类: 和编辑工具栏「你的硬件是」一致
+_DETAIL_TABS = (('mouse', ('鼠标+语音', 'Mouse + Voice')), ('remap', ('键盘辅助', 'Keyboard')),
+                ('pad', ('手柄辅助', 'Gamepad')), ('cam', ('摄像头辅助', 'Camera')),
+                ('global', ('全局参数', 'Global')))
 
 
 def _cat_label(cat: str) -> str:
     return ui_text(*_CAT_LABELS[cat])
 
-# 字段归属表
-_KB_BUTTON_TYPES = {'normal', 'center_band', None}
-_GP_BUTTON_TYPES = {'gp_button', 'gp_stick', 'gp_wheel'}
-_WHEEL_FIELDS = (
-    'wheel_visible', 'wheel_enlarged', 'wheel_mode', 'wheel_offset',
-    'wheel_sectors', 'wheel_center_ring', 'wheel_inner_ring',
-    'wheel_outer_sectors', 'wheel_center_ring_visible', 'wheel_middle_ring_visible',
-)
-_VOICE_FIELDS = (
-    'voice_enabled', 'voice_language', 'voice_commands',
-    'voice_mic_device', 'voice_auto_start', 'voice_chunk_size',
-)
-_GLOBAL_FIELDS = (
-    'geometry', 'transparency', 'click_through', 'grid_size', 'scene_scale',
-    'sim_mode', 'run_toolbar_x', 'run_toolbar_y',
-    'wheel_style', 'cursor_styles',
-)
-
-
-def _is_kb_button(b: dict) -> bool:
-    return b.get('type') not in _GP_BUTTON_TYPES
-
-
-def _is_gp_button(b: dict) -> bool:
-    return b.get('type') in _GP_BUTTON_TYPES
-
-
-def _append_macros_with_suffix(target: list, src: list) -> list:
-    """追加宏到 target, 同名加后缀 _2, _3, ..."""
-    used = {m.get('name') for m in target if m.get('name')}
-    out = list(target)
-    for sm in src:
-        name = sm.get('name', '')
-        if not name:
-            continue
-        new_name = name
-        i = 2
-        while new_name in used:
-            new_name = f"{name}_{i}"
-            i += 1
-        nm = dict(sm)
-        nm['name'] = new_name
-        out.append(nm)
-        used.add(new_name)
-    return out
-
 
 def _merge_profiles(src: dict, dst: dict, categories: set, mode: str) -> dict:
-    """合并 src 选中类别到 dst.
-    mode: 'append' | 'overwrite'; 'global' 类别强制按 overwrite 处理 (无追加语义);
-    'kb' 在 append 模式下中心轮盘 wheel_* 字段跳过 (不动 dst 原样)。"""
-    merged = dict(dst)  # 浅拷一份
-    buttons = list(merged.get('buttons', []))
-
-    # ── 键盘 ──
-    if _CAT_KB in categories:
-        src_kb = [dict(b) for b in src.get('buttons', []) if _is_kb_button(b)]
-        if mode == 'overwrite':
-            buttons = [b for b in buttons if _is_gp_button(b)] + src_kb
-            for k in _WHEEL_FIELDS:
-                if k in src:
-                    merged[k] = src[k]
-            merged['macros'] = list(src.get('macros', []))
-        else:  # append
-            buttons = buttons + src_kb
-            # 中心轮盘 wheel_* 跳过 (geometry 固定)
-            merged['macros'] = _append_macros_with_suffix(
-                merged.get('macros', []) or [], src.get('macros', []) or [])
-
-    # ── 手柄 ──
-    if _CAT_GP in categories:
-        src_gp = [dict(b) for b in src.get('buttons', []) if _is_gp_button(b)]
-        if mode == 'overwrite':
-            buttons = [b for b in buttons if not _is_gp_button(b)] + src_gp
-            merged['gp_macros'] = list(src.get('gp_macros', []))
-        else:  # append
-            buttons = buttons + src_gp
-            merged['gp_macros'] = _append_macros_with_suffix(
-                merged.get('gp_macros', []) or [], src.get('gp_macros', []) or [])
-
-    merged['buttons'] = buttons
-
-    # ── 语音 ──
-    if _CAT_VOICE in categories:
-        if mode == 'overwrite':
-            for k in _VOICE_FIELDS:
-                if k in src:
-                    merged[k] = src[k]
-        else:  # append → 只追加 commands
-            cur_cmds = list(merged.get('voice_commands', []) or [])
-            src_cmds = list(src.get('voice_commands', []) or [])
-            merged['voice_commands'] = cur_cmds + src_cmds
-
-    # ── 全局 (无追加语义, 始终覆盖) ──
-    if _CAT_GLOBAL in categories:
-        for k in _GLOBAL_FIELDS:
-            if k in src:
-                merged[k] = src[k]
-
-    return merged
+    """复制选中类别 (core/profile_merge.merge): 用到的宏一起带过去, 同名不同内容自动改名。"""
+    return profile_merge.merge(src, dst, categories, mode)
 
 
 class _ProfileCopyDialog(QDialog):
@@ -842,16 +754,16 @@ class _ProfileCopyDialog(QDialog):
         left.addStretch()
         # 底对齐的提示 (用 1/2/3/4 序号代替 ⓘ)
         hint = QLabel(ui_text(
-            "1. 全局参数总是覆盖\n\n"
-            "2. 追加按钮按源坐标贴入, 可能与已有按钮重叠, 需要时手动拖开\n\n"
-            "3. 追加模式下中心轮盘跳过, 不动目标\n\n"
-            "4. 追加宏同名时自动加后缀 _2/_3 等",
-            "1. Global settings always overwrite\n\n"
-            "2. Appended buttons keep source positions and may overlap; drag apart if needed\n\n"
-            "3. Append skips the center wheel; the target's wheel is kept\n\n"
-            "4. Duplicate macro names get suffix _2/_3 etc."
+            "1. 手柄辅助输入、摄像头辅助、全局参数总是整套覆盖\n\n"
+            "2. 追加的按键按原位置贴入，可能与已有按键重叠，需要时手动拖开\n\n"
+            "3. 追加时中心轮盘不动；键盘映射只补目标还没映射的键，区域只补还没分区的键\n\n"
+            "4. 用到的宏会一起复制；目标里有同名但内容不同的宏时，复制过去的改名为 _2、_3",
+            "1. Gamepad Assist, Camera Assist and global settings always replace\n\n"
+            "2. Appended keys keep their positions; drag apart if they overlap\n\n"
+            "3. Append keeps the target's wheel; mappings and zones only add unused keys\n\n"
+            "4. Macros in use come along; a clashing name gets _2, _3"
         ))
-        hint.setFont(_make_font(fn, 14))
+        hint.setFont(_make_font(fn, 13))
         hint.setStyleSheet("color: #999; background: transparent; border: none;")
         hint.setWordWrap(True)
         left.addWidget(hint)
@@ -1160,7 +1072,7 @@ class _ProfileCopyDialog(QDialog):
 
 
 class _ProfileDetailPanel(QFrame):
-    """右侧方案详情面板 — 顶部方案名 + 4 个 tab + 4 stacked 详情页"""
+    """右侧方案详情面板 — 顶部方案名 + 5 个 tab (同工具栏「你的硬件是」) + 对应详情页"""
 
     apply_clicked = pyqtSignal(str)   # 点「应用此方案」时发出 (传方案名)
 
@@ -1204,9 +1116,9 @@ class _ProfileDetailPanel(QFrame):
         tab_row.setSpacing(6)
         self._tab_btns: dict = {}
         self._tab_count_lbls: dict = {}
-        self._cur_tab = 'kb'
-        for key in (_CAT_KB, _CAT_GP, _CAT_VOICE, _CAT_GLOBAL):
-            b = QPushButton(_cat_label(key))
+        self._cur_tab = 'mouse'
+        for key, names in _DETAIL_TABS:
+            b = QPushButton(ui_text(*names))
             b.setFixedHeight(36)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFont(_make_font(fn, 13, bold=True))
@@ -1221,7 +1133,7 @@ class _ProfileDetailPanel(QFrame):
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background: transparent;")
         self._pages: dict = {}
-        for key in ('kb', 'gp', 'voice', 'global'):
+        for key, _names in _DETAIL_TABS:
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1244,15 +1156,14 @@ class _ProfileDetailPanel(QFrame):
         if key == self._cur_tab:
             return
         self._cur_tab = key
-        idx_map = {'kb': 0, 'gp': 1, 'voice': 2, 'global': 3}
-        self._stack.setCurrentIndex(idx_map[key])
+        self._stack.setCurrentIndex([k for k, _n in _DETAIL_TABS].index(key))
         self._refresh_tab_styles()
 
     def _refresh_tab_styles(self):
         self._segments.set_selected(self._cur_tab)
 
     def set_profile(self, name: str, cfg: dict, is_active: bool):
-        """从外部刷新: 改方案名 + 重渲染 4 页 + 切回 kb tab + 更新 apply 按钮状态"""
+        """从外部刷新: 改方案名 + 重渲染各页 + 切回第一个 tab + 更新 apply 按钮状态"""
         self._cur_name = name
         self._cur_cfg = cfg or {}
         self._cur_is_active = is_active
@@ -1261,12 +1172,13 @@ class _ProfileDetailPanel(QFrame):
         self._apply_btn.setText(ui_text("当前已是激活方案", "Already Active") if is_active
                                 else ui_text("应用此方案", "Apply Profile"))
         # 重渲染所有页
-        self._render_kb_page()
-        self._render_gp_page()
-        self._render_voice_page()
+        self._render_mouse_page()
+        self._render_remap_page()
+        self._render_pad_page()
+        self._render_cam_page()
         self._render_global_page()
-        # 回到 kb tab
-        self._cur_tab = 'kb'
+        # 回到第一个 tab
+        self._cur_tab = 'mouse'
         self._stack.setCurrentIndex(0)
         self._refresh_tab_styles()
 
@@ -1288,8 +1200,7 @@ class _ProfileDetailPanel(QFrame):
         lay.setSpacing(10)
         return lay
 
-    def _render_kb_page(self):
-        lay = self._page_layout('kb')
+    def _render_kb_sections(self, lay):
         cfg = self._cur_cfg
         # 1. 普通按钮 (含 center_band)
         buttons = cfg.get('buttons', []) or []
@@ -1301,7 +1212,7 @@ class _ProfileDetailPanel(QFrame):
             actions = _summarize_button_actions(b)
             if actions or b.get('type') == 'center_band':
                 kb_btns_with_actions.append((b, actions))
-        lay.addWidget(_make_section_header(ui_text("普通按钮", "Standard Buttons"), len(kb_btns_with_actions)))
+        lay.addWidget(_make_section_header(ui_text("虚拟按键（键盘）", "Virtual keys (keyboard)"), len(kb_btns_with_actions)))
         if kb_btns_with_actions:
             for b, actions in kb_btns_with_actions[:30]:
                 lay.addWidget(_make_button_row(b.get('name', ''), actions))
@@ -1329,24 +1240,8 @@ class _ProfileDetailPanel(QFrame):
             for s in sectors_with[:8]:
                 actions = _summarize_button_actions(s)
                 lay.addWidget(_make_button_row(s.get('name', ui_text('扇区', 'Sector')), actions))
-        # 3. kb 宏
-        macros = cfg.get('macros', []) or []
-        if macros:
-            lay.addSpacing(8)
-            lay.addWidget(_make_section_header(ui_text("键盘宏", "Keyboard Macros"), len(macros)))
-            for m in macros[:10]:
-                name = m.get('name', ui_text('(未命名)', '(unnamed)'))
-                steps = len(m.get('steps', []))
-                lay.addWidget(_make_kv_label(name, ui_text(f"{steps} 步", f"{steps} steps")))
-            if len(macros) > 10:
-                more = QLabel(ui_text(f"  ...还有 {len(macros) - 10} 个宏",
-                                      f"  ...{len(macros) - 10} more macros"))
-                more.setStyleSheet("color: #888; background: transparent;")
-                lay.addWidget(more)
-        lay.addStretch()
 
-    def _render_gp_page(self):
-        lay = self._page_layout('gp')
+    def _render_gp_sections(self, lay):
         cfg = self._cur_cfg
         buttons = cfg.get('buttons', []) or []
         gp_btns = [b for b in buttons if b.get('type') == 'gp_button']
@@ -1358,7 +1253,8 @@ class _ProfileDetailPanel(QFrame):
             actions = _summarize_button_actions(b)
             if actions:
                 gp_btns_with.append((b, actions))
-        lay.addWidget(_make_section_header(ui_text("手柄键", "Gamepad Buttons"), len(gp_btns_with)))
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("虚拟按键（手柄）", "Virtual keys (gamepad)"), len(gp_btns_with)))
         if gp_btns_with:
             for b, actions in gp_btns_with[:30]:
                 lay.addWidget(_make_button_row(b.get('name', ''), actions))
@@ -1401,22 +1297,12 @@ class _ProfileDetailPanel(QFrame):
                 rt = mode_label.get(w.get('rt_mode', ''), w.get('rt_mode', ''))
                 lay.addWidget(_make_kv_label("LT", lt))
                 lay.addWidget(_make_kv_label("RT", rt))
-        # gp 宏
-        gp_macros = cfg.get('gp_macros', []) or []
-        if gp_macros:
-            lay.addSpacing(8)
-            lay.addWidget(_make_section_header(ui_text("手柄宏", "Gamepad Macros"), len(gp_macros)))
-            for m in gp_macros[:10]:
-                name = m.get('name', ui_text('(未命名)', '(unnamed)'))
-                steps = len(m.get('steps', []))
-                lay.addWidget(_make_kv_label(name, ui_text(f"{steps} 步", f"{steps} steps")))
-        lay.addStretch()
 
-    def _render_voice_page(self):
-        lay = self._page_layout('voice')
+    def _render_voice_sections(self, lay):
         cfg = self._cur_cfg
         cmds = cfg.get('voice_commands', []) or []
-        lay.addWidget(_make_section_header(ui_text("配置", "Settings"), -1))
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("语音", "Voice"), -1))
         lay.addWidget(_make_kv_label(ui_text("启用", "Enabled"),
                                      ui_text("开", "On") if cfg.get('voice_enabled') else ui_text("关", "Off")))
         lay.addWidget(_make_kv_label(ui_text("语言", "Language"), cfg.get('voice_language') or "zh-CN"))
@@ -1441,6 +1327,136 @@ class _ProfileDetailPanel(QFrame):
             empty = QLabel(ui_text("  (未配置)", "  (not configured)"))
             empty.setStyleSheet("color: #666; background: transparent;")
             lay.addWidget(empty)
+
+    # ── 鼠标+语音 / 键盘辅助 / 手柄辅助 / 摄像头辅助 ──
+    def _empty(self, lay, text=None):
+        empty = QLabel(text or ui_text("  (无)", "  (none)"))
+        empty.setStyleSheet("color: #666; background: transparent;")
+        empty.setFont(_make_font(get_font(), 13))
+        lay.addWidget(empty)
+
+    def _render_mouse_page(self):
+        lay = self._page_layout('mouse')
+        self._render_kb_sections(lay)
+        self._render_gp_sections(lay)
+        self._render_voice_sections(lay)
+        macros = self._cur_cfg.get('xmacros', []) or []
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("宏（各种输入方式共用）", "Macros (shared)"), len(macros)))
+        if not macros:
+            self._empty(lay)
+        for m in macros[:20]:
+            steps = len(m.get('steps', []))
+            lay.addWidget(_make_kv_label(m.get('name') or ui_text('(未命名)', '(unnamed)'),
+                                         ui_text(f"{steps} 步", f"{steps} steps")))
+        if len(macros) > 20:
+            self._empty(lay, ui_text(f"  ...还有 {len(macros) - 20} 个", f"  ...{len(macros) - 20} more"))
+        lay.addStretch()
+
+    def _render_remap_page(self):
+        lay = self._page_layout('remap')
+        cfg = self._cur_cfg
+        on = ui_text("开", "On") if cfg.get('key_remap_enabled') else ui_text("关", "Off")
+        mode = ui_text("区域映射", "Zones") if cfg.get('key_remap_mode') == 'zone' else ui_text("键盘映射", "Key mapping")
+        lay.addWidget(_make_section_header(ui_text("设置", "Settings"), -1))
+        lay.addWidget(_make_kv_label(ui_text("键盘辅助", "Keyboard Assist"), on))
+        lay.addWidget(_make_kv_label(ui_text("当前使用", "In use"), mode))
+        remaps = cfg.get('key_remaps', []) or []
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("键盘映射", "Key mapping"), len(remaps)))
+        if not remaps:
+            self._empty(lay)
+        for r in remaps[:40]:
+            mark = '' if r.get('enabled', True) else ui_text('（已停用）', ' (off)')
+            lay.addWidget(_make_kv_label(str(r.get('src', '')), f"→ {r.get('dst', '')}{mark}",
+                                         value_color="#E0E0E0" if r.get('enabled', True) else "#777"))
+        zones = cfg.get('key_zones', []) or []
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("区域映射", "Zones"), len(zones)))
+        if not zones:
+            self._empty(lay)
+        for z in zones:
+            keys = z.get('keys', []) or []
+            color = z.get('color', '#E0E0E0')
+            lay.addWidget(_make_kv_label(ui_text(f"区域 {z.get('id', '')}", f"Zone {z.get('id', '')}"),
+                                         ui_text(f"{len(keys)} 个键 → {z.get('dst', '')}", f"{len(keys)} keys → {z.get('dst', '')}"),
+                                         value_color=color))
+        lay.addStretch()
+
+    def _render_pad_page(self):
+        lay = self._page_layout('pad')
+        cfg = self._cur_cfg.get('gamepad_mapping') or {}
+        modes = {'pass': ui_text('直通', 'Pass'), 'dir8': ui_text('8 方向', '8-way'), 'dir4': ui_text('4 方向', '4-way'),
+                 'mouse': ui_text('鼠标指针', 'Mouse'), 'off': ui_text('关闭', 'Off')}
+        uses = {'aim': ui_text('陀螺仪→鼠标', 'Gyro → Mouse'), 'stick': ui_text('陀螺仪→摇杆', 'Gyro → Stick')}
+        lay.addWidget(_make_section_header(ui_text("设置", "Settings"), -1))
+        lay.addWidget(_make_kv_label(ui_text("手柄辅助", "Gamepad Assist"),
+                                     ui_text("开", "On") if cfg.get('enabled') else ui_text("关", "Off")))
+        controllers = cfg.get('controllers') or {}
+        if not controllers:
+            lay.addSpacing(8)
+            self._empty(lay, ui_text("  (还没有设置任何手柄)", "  (no controller set up)"))
+        for index, (key, c) in enumerate(controllers.items(), 1):
+            c = c or {}
+            lay.addSpacing(8)
+            name = ui_text(f"手柄 {index}", f"Controller {index}") if str(key).isdigit() else ui_text(f"手柄 {index}（{key[:9]}…）", f"Controller {index} ({key[:9]}…)")
+            buttons = {k: v for k, v in (c.get('buttons') or {}).items() if v}
+            lay.addWidget(_make_section_header(name, -1))
+            for stick, label in (('left_stick', ui_text('左摇杆', 'Left stick')), ('right_stick', ui_text('右摇杆', 'Right stick'))):
+                sc = c.get(stick) or {}
+                lay.addWidget(_make_kv_label(label, modes.get(sc.get('mode'), sc.get('mode', '—'))))
+            lay.addWidget(_make_kv_label(ui_text('按键映射', 'Buttons'),
+                                         '  '.join(f'{k}→{v}' for k, v in list(buttons.items())[:8]) or ui_text('无', 'None')))
+            gyro = c.get('gyro') or {}
+            lay.addWidget(_make_kv_label(ui_text('陀螺仪', 'Gyro'), uses.get(gyro.get('mode'), '—') if gyro.get('configured')
+                                         else ui_text('未设置', 'Not set')))
+            lay.addWidget(_make_kv_label(ui_text('未设置的按键', 'Other inputs'),
+                                         ui_text('原样转发', 'Forwarded') if c.get('unmapped', 'forward') == 'forward' else ui_text('禁用', 'Disabled')))
+        lay.addStretch()
+
+    def _render_cam_page(self):
+        lay = self._page_layout('cam')
+        cfg = self._cur_cfg.get('camera_assist') or {}
+        roles = {'gestures': ui_text('手势→按键', 'Gestures'), 'air_mouse': ui_text('空气鼠标', 'Air Mouse'), 'move': ui_text('移动', 'Move')}
+        shapes = {'Closed_Fist': ui_text('握拳', 'Fist'), 'Open_Palm': ui_text('张开手掌', 'Open palm'),
+                  'Pointing_Up': ui_text('竖食指', 'Point up'), 'Thumb_Up': ui_text('竖大拇指', 'Thumb up'),
+                  'Thumb_Down': ui_text('大拇指朝下', 'Thumb down'), 'Victory': ui_text('比 V', 'Victory'),
+                  'ILoveYou': ui_text('我爱你手势', 'I love you')}
+        outputs = {'dir8': ui_text('8 方向', '8-way'), 'dir4': ui_text('4 方向', '4-way'), 'stick': ui_text('左摇杆', 'Stick')}
+        lay.addWidget(_make_section_header(ui_text("设置", "Settings"), -1))
+        lay.addWidget(_make_kv_label(ui_text("摄像头辅助", "Camera Assist"),
+                                     ui_text("开", "On") if cfg.get('enabled') else ui_text("关", "Off")))
+        lay.addWidget(_make_kv_label(ui_text("模式", "Mode"),
+                                     ui_text("一直响应", "Always on") if cfg.get('mode') == 'always'
+                                     else ui_text("复合操作（真鼠标优先）", "Combined (real mouse first)")))
+        hands = cfg.get('hands') or {}
+        if not hands:
+            lay.addSpacing(8)
+            self._empty(lay, ui_text("  (还没有设置)", "  (not set up)"))
+        for slot, label, color in (('left', ui_text('左手', 'Left hand'), '#38BDF8'), ('right', ui_text('右手', 'Right hand'), '#F43F5E')):
+            hand = hands.get(slot)
+            if not hand:
+                continue
+            lay.addSpacing(8)
+            lay.addWidget(_make_section_header(label, -1))
+            enabled = hand.get('enabled', True)
+            lay.addWidget(_make_kv_label(ui_text('启用', 'Enabled'), ui_text('是', 'Yes') if enabled else ui_text('否', 'No'),
+                                         value_color=color if enabled else "#777"))
+            role = hand.get('role', 'gestures')
+            lay.addWidget(_make_kv_label(ui_text('用途', 'Use'), roles.get(role, role)))
+            if role == 'gestures':
+                disabled = set(hand.get('disabled') or [])
+                for shape, key in (hand.get('gestures') or {}).items():
+                    name = shapes.get(shape, ui_text('自定义手势', 'Custom gesture') if str(shape).startswith('custom:') else shape)
+                    off = ui_text('（已禁用）', ' (off)') if shape in disabled else ''
+                    lay.addWidget(_make_kv_label(name, f"→ {key}{off}", value_color="#777" if off else "#E0E0E0"))
+            elif role == 'air_mouse':
+                lay.addWidget(_make_kv_label(ui_text('灵敏度', 'Speed'), f"{hand.get('sensitivity', 50)}%"))
+            else:
+                lay.addWidget(_make_kv_label(ui_text('输出', 'Output'), outputs.get(hand.get('output'), hand.get('output', '—'))))
+                actions = hand.get('actions') or {}
+                if hand.get('output') != 'stick':
+                    lay.addWidget(_make_kv_label(ui_text('方向键', 'Keys'), '  '.join(str(v) for v in actions.values() if v) or '—'))
         lay.addStretch()
 
     def _render_global_page(self):
@@ -1654,7 +1670,7 @@ class ProfileManagerDialog(QDialog):
         self._viewed_name: str = ""   # 右侧详情正在查看的方案 (跟 active 解耦)
         self._init_ui()
         from views.ui_components import finish_dialog
-        finish_dialog(self, (1200, 820), actions=[self._ui_new_btn, self._ui_copy_btn, self._ui_import_btn, self._detail_panel._apply_btn], columns=True, guidance=('① 左侧选择方案查看 → ② 右侧确认内容 → ③ 应用此方案', '1 Select a profile to inspect → 2 Review details → 3 Apply the profile'))
+        finish_dialog(self, (1200, 820), actions=[self._ui_pack_btn, self._ui_unpack_btn, self._ui_new_btn, self._ui_copy_btn, self._ui_import_btn, self._detail_panel._apply_btn], columns=True, guidance=('① 左侧选择方案查看 → ② 右侧确认内容 → ③ 应用此方案', '1 Select a profile to inspect → 2 Review details → 3 Apply the profile'))
         self._refresh()
         self._center_on_screen()
         self._drag_pos = None
@@ -1790,6 +1806,27 @@ class ProfileManagerDialog(QDialog):
             }}
             QPushButton:hover {{ background: {C_GRAY_H}; }}
         """
+
+        # 「打包全部配置」: 纯文字链接, 放在「新建」左边
+        pack_btn = QPushButton(ui_text('打包全部配置', 'Pack all settings'))
+        pack_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pack_btn.setFont(_make_font(get_font(), 14))
+        pack_btn.setToolTip(ui_text('把所有方案和快捷键、外观、快捷切换、摄像头手势等全局设置打成一个压缩包',
+                                    'Pack every profile plus hotkeys, appearance, quick switch and camera gestures into one zip'))
+        pack_btn.setStyleSheet(f'QPushButton {{ color: {C_AMBER}; background: transparent; border: none; '
+                               f'text-decoration: underline; padding: 0 6px; }}')
+        pack_btn.clicked.connect(self._on_pack_all)
+        self._ui_pack_btn = pack_btn
+        btn_row.addWidget(pack_btn)
+        unpack_btn = QPushButton(ui_text('导入配置包', 'Import pack'))
+        unpack_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        unpack_btn.setFont(_make_font(get_font(), 14))
+        unpack_btn.setToolTip(ui_text('从「打包全部配置」得到的压缩包恢复方案和全局设置；导入前会自动备份现在的配置',
+                                      'Restore profiles and global settings from a pack; the current settings are backed up first'))
+        unpack_btn.setStyleSheet(pack_btn.styleSheet())
+        unpack_btn.clicked.connect(self._on_import_pack)
+        self._ui_unpack_btn = unpack_btn
+        btn_row.addWidget(unpack_btn)
 
         new_btn = self._build_bottom_btn("\uE710", "\uff0b", t("profile.new"))
         new_btn.setStyleSheet(btn_style)
@@ -1990,6 +2027,61 @@ class ProfileManagerDialog(QDialog):
             self._refresh()
         else:
             _StyledMessageDialog(t("dialog.error"), t("profile.error_import_invalid"), self).exec()
+
+    def _on_pack_all(self):
+        """打包全部配置: 让用户选保存位置, 把所有方案 + 全局设置打成一个 zip。"""
+        import os
+        import time
+        from core.config_manager import export_all
+        default = os.path.join(os.path.expanduser('~'), 'Desktop',
+                               ui_text('蛋挞配置备份', 'TEGGTouch-settings') + time.strftime('-%Y%m%d') + '.zip')
+        path, _ = QFileDialog.getSaveFileName(self, ui_text('选择打包保存位置', 'Save the pack as'), default, 'Zip (*.zip)')
+        if not path:
+            return
+        if not path.lower().endswith('.zip'):
+            path += '.zip'
+        try:
+            count = export_all(path)
+        except Exception as e:
+            _StyledMessageDialog(t("dialog.error"), ui_text(f'打包失败：{e}', f'Packing failed: {e}'), self).exec()
+            return
+        _StyledMessageDialog(t("dialog.success"),
+                             ui_text(f'已打包 {count} 个方案和全局设置：\n{path}', f'Packed {count} profiles and global settings:\n{path}'),
+                             self).exec()
+
+    def _on_import_pack(self):
+        """导入配置包: pick the zip, show what is in it, confirm, back up, import, reload."""
+        import os
+        from core.config_manager import get_active_profile_name, import_all, read_pack
+        path, _ = QFileDialog.getOpenFileName(self, ui_text('选择配置包', 'Choose a pack'),
+                                              os.path.join(os.path.expanduser('~'), 'Desktop'), 'Zip (*.zip)')
+        if not path:
+            return
+        try:
+            info = read_pack(path)
+        except ValueError as e:
+            _StyledMessageDialog(t("dialog.error"), str(e), self).exec()
+            return
+        names = '、'.join(info['profiles'][:6]) + (ui_text(f' 等 {len(info["profiles"])} 个', f' and more ({len(info["profiles"])})')
+                                                  if len(info['profiles']) > 6 else '')
+        message = ui_text(f'包里有 {len(info["profiles"])} 个方案：{names}\n同名方案会被替换，其他方案保留；'
+                          f'快捷键、摄像头手势和录制等全局设置也会换成包里的。\n导入前会自动备份现在的配置。',
+                          f'{len(info["profiles"])} profiles. Same-name profiles and global settings are replaced; '
+                          f'the current settings are backed up first.')
+        if _StyledConfirmDialog(ui_text('导入配置包', 'Import pack'), message, self).exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            result = import_all(path)
+        except Exception as e:
+            _StyledMessageDialog(t("dialog.error"), ui_text(f'导入失败：{e}', f'Import failed: {e}'), self).exec()
+            return
+        self.profile_switched.emit(get_active_profile_name())          # 重新加载当前方案
+        self._refresh()
+        _StyledMessageDialog(t("dialog.success"),
+                             ui_text(f'已导入 {result["profiles"]} 个方案和全局设置。快捷键等部分设置重启蛋挞后生效。\n'
+                                     f'之前的配置备份在：\n{result["backup"]}',
+                                     f'Imported {result["profiles"]} profiles. Some settings apply after a restart.\n'
+                                     f'Backup: {result["backup"]}'), self).exec()
 
     def _on_export(self, name):
         path, _ = QFileDialog.getSaveFileName(
