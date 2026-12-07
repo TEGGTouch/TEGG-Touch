@@ -3,7 +3,7 @@ TEGG Touch 蛋挞 (PyQt6) - wheel_model.py
 轮盘扇区 & 中心圆环 配置数据模型。
 """
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, field, asdict
 
 
 @dataclass
@@ -27,6 +27,7 @@ class WheelSectorData:
     wheeldown: str = ""
     xbutton1: str = ""
     xbutton2: str = ""
+    click_repeat: dict = field(default_factory=dict)   # 连点, 见 core/click_repeat.py
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -57,6 +58,7 @@ class WheelRingData:
     wheeldown: str = ""
     xbutton1: str = ""
     xbutton2: str = ""
+    click_repeat: dict = field(default_factory=dict)   # 连点, 见 core/click_repeat.py
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -210,6 +210,8 @@ class VoiceTestDialog(QDialog):
 
     def __init__(self, commands, language, parent=None, mic_device=None):
         super().__init__(parent)
+        from views.voice2_widgets import claims_mic
+        claims_mic(self)                  # toolbar level meter pauses while testing
         self._commands = commands
         self._language = language
         self._mic_device = mic_device

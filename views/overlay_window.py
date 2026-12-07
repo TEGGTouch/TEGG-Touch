@@ -3,6 +3,7 @@ TEGG Touch 蛋挞 (PyQt6) - overlay_window.py
 全屏透明覆盖窗口 — 替代旧版 FloatingApp。
 """
 
+import ctypes
 import logging
 import os
 
@@ -57,6 +58,9 @@ class OverlayWindow(QGraphicsView):
         self._voice_active = False   # 运行模式中语音开关状态
         self._buttons_hidden = False
         self._profile_name = ''
+        self._marquee = None             # 编辑模式框选进行中的状态
+        self._wheel_follow = False       # 拖选中的按钮时, 选中的轮盘跟着走
+        self._selection_visuals = None   # 选中效果 (首次用到时创建)
         self._current_opacity = DEFAULT_TRANSPARENCY
         self._moba_lock_item = None   # MOBA 施法锁定中的按钮 (驱动变暗 + 蓝框)
         self._scene_scale = DEFAULT_SCENE_SCALE
@@ -64,6 +68,8 @@ class OverlayWindow(QGraphicsView):
         # 弹窗单例引用 — 防止重复打开
         self._dlg_profile = None
         self._dlg_voice = None
+        self._dlg_voice_test = None
+        self._dlg_voice2 = None
         self._dlg_hotkey = None
         self._dlg_key_remap = None
         self._dlg_gp_setup = None
@@ -135,6 +141,12 @@ class OverlayWindow(QGraphicsView):
         self._edit_toolbar.add_profile_switch_clicked.connect(self._on_add_profile_switch)
         self._edit_toolbar.add_center_band_clicked.connect(self._on_add_center_band)
         self._edit_toolbar.voice_clicked.connect(self._open_voice_settings)
+        self._edit_toolbar.voice_mode_change_requested.connect(self._on_voice_mode_requested)
+        self._edit_toolbar.voice_test_clicked.connect(self._open_voice_test)
+        self._edit_toolbar.voice2_mapping_clicked.connect(self._open_voice2_mapping)
+        self._edit_toolbar.voice2_library_clicked.connect(self._open_voice2_library)
+        self._edit_toolbar.voice2_download_clicked.connect(self._open_voice2_download)
+        self._edit_toolbar.voice_mic_changed.connect(self._on_toolbar_mic_changed)
         self._edit_toolbar.keyboard_clicked.connect(self._toggle_soft_keyboard)
         self._edit_toolbar.key_remap_clicked.connect(self._open_key_remap)
         self._edit_toolbar.my_keyboard_clicked.connect(self._open_keyboard_overview)
@@ -181,22 +193,22 @@ class OverlayWindow(QGraphicsView):
         self._run_toolbar.pt_clicked.connect(self._on_pt_clicked)
         self._run_toolbar.collapse_clicked.connect(self._toggle_collapse_run_toolbar)
         self._run_toolbar.key_remap_clicked.connect(self._toggle_key_remap_from_toolbar)
+        self._run_toolbar.assist_clicked.connect(self._on_assist_clicked)
         # 第一行状态: 键盘辅助 (F2 / 启动 / 切方案) 与手柄辅助 (启动成功 / 停止) 变化时刷新
         self._run_controller.key_remap_state_changed.connect(lambda _on: self._sync_run_status())
         self._run_controller.gamepad_assist_state_changed.connect(lambda _on: self._sync_run_status())
         self._run_controller.camera_assist_state_changed.connect(lambda _on: self._sync_run_status())
 
-        # 悬浮球 (运行时呼出, 左键切工具栏 / 右键切按键 / 中键停止)
+        # 悬浮球 = 收起后的运行工具栏 (左键展开 / 右键切按键 / 中键停止 / 拖动 = 移动工具栏)
         self._collapsed_bubble = CollapsedBubble(parent=self)
         self._collapsed_bubble.hide()
-        self._collapsed_bubble.toggle_toolbar_requested.connect(
-            self._toggle_run_toolbar_visibility)
+        self._collapsed_bubble.toggle_toolbar_requested.connect(self._expand_run_toolbar)
         self._collapsed_bubble.toggle_buttons_requested.connect(
             self._toggle_buttons_visibility)
         self._collapsed_bubble.stop_requested.connect(self.to_edit)
         self._collapsed_bubble.moved.connect(self._on_bubble_moved)
         self._run_toolbar.cursor_toggle_clicked.connect(self._toggle_cursor_visibility)
-        self._run_collapsed = False                 # 悬浮球是否可见
+        self._run_collapsed = False                 # 运行工具栏是否收起成悬浮球
         self._cursor_visible = True                 # 自绘光标是否显示 (F3, per-profile)
 
         # 工具栏拖拽时同步软键盘位置 (匹配原版 _dm 中的 _position_above_toolbar 调用)
@@ -249,6 +261,7 @@ class OverlayWindow(QGraphicsView):
 
         # 连接场景信号
         self._scene.button_double_clicked.connect(self._open_button_editor)
+        self._scene.selectionChanged.connect(self._update_selection_tip)   # 选中状态 → 工具栏上方提示
         self._scene.wheel_rebuilt.connect(self._on_wheel_rebuilt)
 
         # ── 默认透明度 (与工具栏滑块初始值一致) ──
@@ -275,6 +288,7 @@ class OverlayWindow(QGraphicsView):
         self._recover_hidden_controllers()
         self._refresh_gamepad_assist_state()
         self._refresh_camera_assist_state()
+        self._refresh_voice_state()
         # ── 外观 (wheel_style + cursor_styles) per-profile, 启动同时按 profile 配置应用 ──
         self._resolve_appearance_from_profile(_hk)
         self._apply_appearance_to_items()
@@ -289,6 +303,7 @@ class OverlayWindow(QGraphicsView):
         if not isinstance(saved_grid, (int, float)):
             saved_grid = DEFAULT_GRID_SIZE
         self._scene.grid_size = int(saved_grid)
+        self._scene.profile_name = profile_name
         self._scene.load_from_config(config)
         # scene_scale: view 层缩放; load_from_config 后再 set, 保证写入正确的 _config
         saved_scale = config.get('scene_scale', DEFAULT_SCENE_SCALE)
@@ -357,6 +372,10 @@ class OverlayWindow(QGraphicsView):
 
     def to_run(self):
         """切换到运行模式"""
+        self._close_config_brush()
+        self._marquee = None
+        self._clear_selection()
+        self._edit_toolbar.set_status_tip('')
         # 幂等: 已在运行态则跳过, 避免重复 save_config/install_wheel_hook/重启语音引擎
         # (重复进入会孤儿化语音引擎并泄漏虚拟盘符 → 语音失灵)
         if self._current_mode == 'run':
@@ -391,26 +410,22 @@ class OverlayWindow(QGraphicsView):
         self._run_toolbar.set_saved_position(saved_x, saved_y)
         self._run_toolbar.show()
         self._voice_active = False
-        self._run_toolbar.update_voice_state(False)
 
         # 自动启用语音（如果用户在设置中勾选了"运行时启用音频"）
         cfg_voice = self._scene.get_config() or {}
+        from core import voice_library
         if (cfg_voice.get('voice_auto_start', True)
-                and cfg_voice.get('voice_commands')):
-            if self._check_microphone():
-                voice_config = {
-                    'voice_enabled': True,
-                    'voice_commands': cfg_voice['voice_commands'],
-                    'voice_language': cfg_voice.get('voice_language', 'zh-CN'),
-                    'voice_mic_device': cfg_voice.get('voice_mic_device', None),
-                    'voice_chunk_size': cfg_voice.get('voice_chunk_size', None),
-                }
+                and voice_library.has_commands(cfg_voice)):
+            if not self._voice2_lang_ok(cfg_voice):
+                pass
+            elif self._check_microphone():
+                voice_config = voice_library.runtime_config(cfg_voice)
                 self._run_controller._start_voice(voice_config)
                 self._voice_active = True
                 self._run_inputs.add('voice')
-                self._run_toolbar.update_voice_state(True)
             else:
                 self._toast.show_toast(t("voice_dialog.mic_not_found"))
+        self._sync_run_status()
 
         self._run_toolbar.update_auto_center(False)
         self._run_toolbar.update_buttons_visibility(False)
@@ -426,15 +441,15 @@ class OverlayWindow(QGraphicsView):
         self._set_drawn_cursor(self._cursor_visible)
         self._run_toolbar.update_cursor_state(self._cursor_visible)
 
-        # 恢复保存的运行时界面状态 (per-profile): 按键隐藏 / 工具栏隐藏 / 折叠悬浮球
-        # 顺序: 先隐按键, 再隐工具栏, 最后呼出悬浮球 → 还原「只剩悬浮球」这类组合
+        # 恢复保存的运行时界面状态 (per-profile): 按键隐藏 / 工具栏收起成悬浮球
         cfg_view = self._scene.get_config() or {}
         if cfg_view.get('buttons_hidden', False):
             self._toggle_buttons_visibility()   # _buttons_hidden False→True
-        if cfg_view.get('run_toolbar_hidden', False):
-            self._run_toolbar.hide()
-        if cfg_view.get('bubble_collapsed', False):
-            self._collapse_run_toolbar()        # 呼出悬浮球到保存位置
+        # 旧版的「工具栏隐藏, 只剩悬浮球」(run_toolbar_hidden) 也按收起处理
+        if cfg_view.get('bubble_collapsed', False) or cfg_view.get('run_toolbar_hidden', False):
+            if cfg_view.get('run_toolbar_hidden', False):
+                self._persist_view_state('run_toolbar_hidden', False)
+            self._collapse_run_toolbar()
 
         from core.focus_debug import format_foreground
         logger.info("Entered run mode | %s", format_foreground())
@@ -463,7 +478,6 @@ class OverlayWindow(QGraphicsView):
         self._run_toolbar.hide()
         self._collapsed_bubble.hide()
         self._run_collapsed = False
-        self._run_toolbar.update_collapse_state(False)
         self._edit_toolbar.show()
         self._smart_pt_timer.start()
 
@@ -481,32 +495,32 @@ class OverlayWindow(QGraphicsView):
     }
 
     def _collapse_run_toolbar(self):
-        """呼出悬浮球 (工具栏不消失)。位置从 config 读取, 首次为工具栏左侧 20px。"""
+        """「‹」/ F4: 工具栏收起成悬浮球, 悬浮球放在工具栏左上角。"""
         if self._current_mode != 'run' or self._run_collapsed:
             return
-        cfg = self._scene.get_config() or {}
-        bx = cfg.get('bubble_x')
-        by = cfg.get('bubble_y')
-        if bx is None or by is None:
-            tb_geo = self._run_toolbar.frameGeometry()
-            bx = tb_geo.x() - CollapsedBubble.SIZE - 20
-            by = tb_geo.y() + max(0, (tb_geo.height() - CollapsedBubble.SIZE) // 2)
-        self._collapsed_bubble.show_at(bx, by)
+        corner = self._run_toolbar.frameGeometry().topLeft()
+        self._run_toolbar.hide()
+        self._collapsed_bubble.show_at(corner.x(), corner.y())
         self._run_collapsed = True
-        self._run_toolbar.update_collapse_state(True)
         self._persist_view_state('bubble_collapsed', True)
 
     def _expand_run_toolbar(self):
-        """收起悬浮球 (工具栏保持原状)。"""
+        """点悬浮球 / F4: 从悬浮球的位置展开 (工具栏左上角 = 悬浮球左上角, 超出屏幕就整体挪回来)。"""
         if not self._run_collapsed:
             return
+        corner = self._collapsed_bubble.pos()
         self._collapsed_bubble.hide()
         self._run_collapsed = False
-        self._run_toolbar.update_collapse_state(False)
+        if self._current_mode == 'run':
+            self._run_toolbar.set_saved_position(corner.x(), corner.y())
+            self._run_toolbar.show()
+            self._run_toolbar.raise_()
+            pos = self._run_toolbar.pos()
+            self._on_run_toolbar_moved(pos.x(), pos.y())
         self._persist_view_state('bubble_collapsed', False)
 
     def _toggle_collapse_run_toolbar(self):
-        """F4: 切换悬浮球显隐"""
+        """F4: 收起 / 展开"""
         if self._current_mode != 'run':
             return
         if self._run_collapsed:
@@ -514,23 +528,12 @@ class OverlayWindow(QGraphicsView):
         else:
             self._collapse_run_toolbar()
 
-    def _toggle_run_toolbar_visibility(self):
-        """悬浮球左键 → 切换运行工具栏显示/隐藏 (悬浮球本身不动)。"""
-        if self._current_mode != 'run':
-            return
-        if self._run_toolbar.isVisible():
-            self._run_toolbar.hide()
-        else:
-            self._run_toolbar.show()
-            self._run_toolbar.raise_()
-        self._persist_view_state('run_toolbar_hidden', not self._run_toolbar.isVisible())
-
     def _on_bubble_moved(self, x: int, y: int):
-        """悬浮球拖拽结束 → 写入 config 持久化位置"""
+        """拖动悬浮球 = 移动工具栏: 记成工具栏左上角"""
         cfg = self._scene.get_config()
         if cfg is not None:
-            cfg['bubble_x'] = x
-            cfg['bubble_y'] = y
+            cfg['run_toolbar_x'] = x
+            cfg['run_toolbar_y'] = y
             self._scene.save_config()
 
     def _on_input_tab_changed(self, tab: str):
@@ -567,6 +570,12 @@ class OverlayWindow(QGraphicsView):
             logger.exception("Gamepad Assist status check failed")
             state = 'missing'
         self._edit_toolbar.set_gamepad_assist_state(state, self._gamepad_mapping_config()['enabled'])
+        if self._current_mode != 'run':
+            # 手柄辅助常驻: 编辑模式下也按当前方案开始 / 更新 / 停止接管 (运行模式由 RunController 自己同步)
+            try:
+                self._run_controller.sync_gamepad_assist()
+            except Exception:
+                logger.exception("Gamepad Assist sync failed")
         return state
 
     def _on_gamepad_assist_clicked(self, state: str):
@@ -629,19 +638,68 @@ class OverlayWindow(QGraphicsView):
                     mapping.get('enabled'), len(mapping.get('controllers', {})))
 
     def _sync_run_status(self):
-        """运行工具栏第一行: 键盘辅助 (模式 + 是否生效) / 手柄辅助 (是否在工作)。"""
+        """运行工具栏第一行四个胶囊: 本方案没设置 → 灰色 (提示原因); 否则 开 = 本次运行在输出。"""
         cfg = self._scene.get_config() or {}
+        rc = self._run_controller
+        bar = self._run_toolbar
+        from core import keyboard_hook, voice_library
+        # 语音: 有口令就可用; 开 = 引擎在跑且没暂停 (没在跑时点一下会启动)
+        has_voice = voice_library.has_commands(cfg)
+        bar.set_assist('voice', self._voice_active and not rc.assist_paused('voice'), has_voice,
+                       ui_text('本方案还没有配语音口令（在编辑模式的「语音」里设置）',
+                               'This profile has no voice phrases yet (set them up in edit mode)'))
+        # 键盘辅助: 方案启用且有映射; 开 = 没被 F2 / 胶囊临时关掉
         mode = 'zone' if cfg.get('key_remap_mode') == 'zone' else 'single'
-        self._run_toolbar.update_key_remap_state(self._run_controller.key_remap_active, mode)
-        self._run_toolbar.update_gamepad_assist_state(self._run_controller.gamepad_assist_active)
-        self._run_toolbar.update_camera_assist_state(self._run_controller.camera_assist_active)
+        if not cfg.get('key_remap_enabled', True):
+            reason = ui_text('本方案没有启用键盘辅助（在「我的键盘」里打开）',
+                             'Keyboard Assist is off for this profile (turn it on in My Keyboard)')
+        else:
+            reason = ui_text('本方案还没有设置键盘映射（单键 / 区域映射）',
+                             'This profile has no key mapping yet (single-key / zone)')
+        bar.set_assist('keyboard', rc.key_remap_active, keyboard_hook.has_remaps(), reason, mode)
+        # 手柄 / 摄像头辅助: 本次运行真的在工作才可用; 开 = 没暂停
+        from engine.camera_assist_runtime import CameraAssistRuntime
+        from engine.gamepad_assist_runtime import GamepadAssistRuntime
+        if GamepadAssistRuntime.wanted(cfg.get('gamepad_mapping')):
+            reason = ui_text('手柄辅助没有启动（驱动没装好或启动失败）',
+                             'Gamepad Assist did not start (drivers missing or start failed)')
+        else:
+            reason = ui_text('本方案没有启用手柄辅助（在「手柄设置」里打开）',
+                             'Gamepad Assist is off for this profile (turn it on in Gamepad Settings)')
+        bar.set_assist('gamepad', not rc.assist_paused('gamepad'), rc.gamepad_assist_active, reason)
+        if CameraAssistRuntime.wanted(cfg.get('camera_assist')):
+            reason = ui_text('摄像头辅助没有启动（组件没装或摄像头打不开）',
+                             'Camera Assist did not start (add-on missing or camera unavailable)')
+        else:
+            reason = ui_text('本方案没有启用摄像头辅助（在「摄像头设置」里打开）',
+                             'Camera Assist is off for this profile (turn it on in Camera Setup)')
+        bar.set_assist('camera', not rc.assist_paused('camera'), rc.camera_assist_active, reason)
+
+    def _on_assist_clicked(self, name: str):
+        """运行工具栏胶囊: 本次运行暂停 / 恢复 (只切断输出, 不改方案设置)"""
+        if self._current_mode != 'run':
+            return
+        if name == 'voice':
+            self._toggle_voice()
+            return
+        if name == 'keyboard':
+            self._toggle_key_remap_from_toolbar()
+            return
+        paused = not self._run_controller.assist_paused(name)
+        self._run_controller.set_assist_paused(name, paused)
+        logger.info("Assist %s %s for this run", name, 'paused' if paused else 'resumed')
+        self._sync_run_status()
 
     def _toggle_key_remap_from_toolbar(self):
         """运行工具栏「键盘辅助 [F2]」: 与 F2 快捷键相同; 方案里没有映射时给个提示。"""
         from core import keyboard_hook
         if not keyboard_hook.has_remaps():
-            self._toast.show_toast(ui_text('当前方案还没有设置键盘辅助（单键 / 区域映射）',
-                                           'This profile has no Keyboard Assist mapping yet'))
+            if not (self._scene.get_config() or {}).get('key_remap_enabled', True):
+                self._toast.show_toast(ui_text('当前方案没有启用键盘辅助（在「我的键盘」里打开）',
+                                               'Keyboard Assist is off for this profile (turn it on in My Keyboard)'))
+            else:
+                self._toast.show_toast(ui_text('当前方案还没有设置键盘辅助（单键 / 区域映射）',
+                                               'This profile has no Keyboard Assist mapping yet'))
             return
         self._run_controller.toggle_key_remap()
 
@@ -825,11 +883,8 @@ class OverlayWindow(QGraphicsView):
                 it.setVisible(False)
         else:
             self._scene._update_ring_visibility()
-        # 隐藏按键时连带隐藏自绘光标: 没有可瞄准的 UI, 且全穿透游戏(鼠标视角)里
-        # 光标会被游戏每帧拽回屏幕中心 → 表现为黑光标锁中心抖动。
-        # 恢复按键时按用户的光标偏好(F3, cursor_visible)还原。
-        if self._current_mode == 'run':
-            self._set_drawn_cursor(False if self._buttons_hidden else self._cursor_visible)
+        # F7 只藏按键, 光标只听 F3 (cursor_visible): 游戏藏起/锁住系统光标时自绘光标是唯一能看到的
+        # 指针, 跟着藏掉就找不到鼠标、也够不到运行工具栏 (锁中心的游戏由独立指针处理, 不再抖)。
         self._run_toolbar.update_buttons_visibility(self._buttons_hidden)
         self._persist_view_state('buttons_hidden', self._buttons_hidden)
 
@@ -857,19 +912,19 @@ class OverlayWindow(QGraphicsView):
     def _toggle_voice(self):
         """运行模式中切换语音识别开关"""
         config = self._scene.get_config() or {}
-        commands = config.get('voice_commands', [])
-        language = config.get('voice_language', 'zh-CN')
+        from core import voice_library
+        has_commands = voice_library.has_commands(config)
 
         if self._voice_active:
-            # 关闭语音
-            self._run_controller._stop_voice()
-            self._voice_active = False
-            self._run_toolbar.update_voice_state(False)
+            # 语音在跑: 只暂停 / 恢复输出 (麦克风照常听, 不重启引擎)
+            paused = not self._run_controller.assist_paused('voice')
+            self._run_controller.set_assist_paused('voice', paused)
+            self._sync_run_status()
             from core.focus_debug import format_foreground
-            logger.info("Voice OFF | %s", format_foreground())
+            logger.info("Voice %s | %s", 'paused' if paused else 'resumed', format_foreground())
         else:
             # 开启语音 — 检查是否有配置指令
-            if not commands:
+            if not has_commands:
                 self._toast.show_toast(t("voice.error_no_commands"))
                 logger.warning("Voice toggle: no commands configured")
                 return
@@ -878,20 +933,17 @@ class OverlayWindow(QGraphicsView):
                 self._toast.show_toast(t("voice_dialog.mic_not_found"))
                 logger.warning("Voice toggle: no microphone detected")
                 return
-            voice_config = {
-                'voice_enabled': True,
-                'voice_commands': commands,
-                'voice_language': language,
-                'voice_mic_device': config.get('voice_mic_device', None),
-                'voice_chunk_size': config.get('voice_chunk_size', None),
-            }
+            if not self._voice2_lang_ok(config):
+                return
+            voice_config = voice_library.runtime_config(config)
             self._run_controller._start_voice(voice_config)
+            self._run_controller.set_assist_paused('voice', False)
             self._voice_active = True
             self._run_inputs.add('voice')
-            self._run_toolbar.update_voice_state(True)
+            self._sync_run_status()
             from core.focus_debug import format_foreground
-            logger.info("Voice ON | %d commands | %s",
-                        len(commands), format_foreground())
+            logger.info("Voice ON | %s | %d commands | %s", voice_config.get('voice_mode'),
+                        len(voice_config.get('voice_commands', [])), format_foreground())
 
     def _toggle_auto_center(self):
         """切换自动回中"""
@@ -1313,8 +1365,30 @@ class OverlayWindow(QGraphicsView):
         dialog.saved.connect(lambda data: self._on_button_saved(item))
         dialog.deleted.connect(lambda it: self._on_button_deleted(it))
         dialog.copied.connect(lambda it: self._on_button_copied(it))
+        dialog.config_brush_requested.connect(self._open_config_brush)
         _register(dialog)
         dialog.show()
+
+    # ── 配置刷 (编辑器「复制配置」) ──
+    def _open_config_brush(self, source_item=None):
+        if self._current_mode != 'edit':
+            return
+        self._close_config_brush()
+        from views.config_brush_panel import ConfigBrushPanel
+        telemetry.feature('button.config_brush')
+        panel = ConfigBrushPanel(self, self._scene, preselect=source_item, keep_below=self._edit_toolbar)
+        panel.closed.connect(lambda: setattr(self, '_config_brush', None))
+        self._config_brush = panel
+        panel.show()
+
+    def _close_config_brush(self):
+        panel = getattr(self, '_config_brush', None)
+        self._config_brush = None
+        if panel is not None:
+            try:
+                panel.close()
+            except RuntimeError:
+                pass
 
     def _on_button_saved(self, item):
         """按钮编辑保存后"""
@@ -1322,7 +1396,10 @@ class OverlayWindow(QGraphicsView):
         self._scene.save_config()
 
     def _on_button_deleted(self, item):
-        """按钮删除后"""
+        """按钮删除后 (方案切换按钮: 所有方案里都删掉, 编辑弹窗里已确认过)"""
+        if getattr(item.data, 'btn_type', '') == 'profile_switch':
+            from core.profile_switch import delete_switch
+            delete_switch(item.data.switch_id)
         self._scene.delete_button(item)
         self._scene.save_config()
 
@@ -1382,11 +1459,22 @@ class OverlayWindow(QGraphicsView):
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_profile'))
         dialog.profile_switched.connect(self._on_profile_switched)
+        dialog.profile_renamed.connect(self._on_profile_renamed)
         self._dlg_profile = dialog
         dialog.show()
 
+    def _on_profile_renamed(self, old, new):
+        """当前方案被改名: 名字跟上 (方案切换按钮按方案名决定在哪里显示)。"""
+        if old != self._profile_name:
+            return
+        self._profile_name = new
+        self._scene.profile_name = new
+        self._edit_toolbar.set_profile_name(new)
+        self._run_toolbar.set_profile_name(new)
+
     def _on_profile_switched(self, name, config=None, save_current=True):
         """方案切换"""
+        self._close_config_brush()
         # 保存当前方案
         if save_current:
             self._scene.save_config()
@@ -1438,6 +1526,7 @@ class OverlayWindow(QGraphicsView):
         if not isinstance(saved_grid, (int, float)):
             saved_grid = DEFAULT_GRID_SIZE
         self._scene.grid_size = int(saved_grid)
+        self._scene.profile_name = name
         self._scene.load_from_config(config)
         saved_scale = config.get('scene_scale', DEFAULT_SCENE_SCALE)
         if not isinstance(saved_scale, (int, float)):
@@ -1456,6 +1545,7 @@ class OverlayWindow(QGraphicsView):
         self._edit_toolbar.set_profile_name(name)
         self._refresh_gamepad_assist_state()
         self._refresh_camera_assist_state()
+        self._refresh_voice_state()
         self._run_toolbar.set_profile_name(name)
         # 同步轮盘按钮状态到工具栏
         self._edit_toolbar.set_wheel_state(self._scene.wheel_visible)
@@ -1516,13 +1606,14 @@ class OverlayWindow(QGraphicsView):
                 self._toggle_buttons_visibility()
             cfg = self._scene.get_config()
             # Keep the current running controls; refresh commands for the destination.
-            voice_config = dict(cfg, voice_enabled=bool(self._voice_active and cfg.get('voice_commands')))
+            from core import voice_library
+            voice_config = voice_library.runtime_config(cfg, enabled=self._voice_active)
             self._run_controller.finish_profile_switch(voice_config)
             self._sync_run_status()
             self._voice_active = bool(self._run_controller._voice_engine)
-            self._run_toolbar.update_voice_state(self._voice_active)
+            self._sync_run_status()
             self._run_toolbar.update_buttons_visibility(self._buttons_hidden)
-            self._set_drawn_cursor(False if self._buttons_hidden else self._cursor_visible)
+            self._set_drawn_cursor(self._cursor_visible)          # F7 never hides the cursor (F3 does)
         self._toast.show_toast(t('profile_switch.switched', name=self._profile_name)
                               if success else t('profile_switch.failed'))
 
@@ -1551,18 +1642,205 @@ class OverlayWindow(QGraphicsView):
         self._dlg_voice = dialog
         dialog.show()
 
+    # ── 语音V2 / 语音「测试」 (2026-12-05) ──
+
+    def _refresh_voice_state(self):
+        """工具栏语音页: 当前方案用哪个版本 + 语音V2 模型包是否就绪。"""
+        from core import voice_library
+        try:
+            from core import addons
+            state = addons.status('voice-model')
+        except Exception:
+            logger.exception("Voice V2 status check failed")
+            state = 'missing'
+        cfg = self._scene.get_config() or {}
+        mode = voice_library.voice_mode(cfg)
+        self._edit_toolbar.set_voice_mode(mode)
+        self._edit_toolbar.set_voice2_state(state)
+        self._edit_toolbar.set_voice_mic(self._voice_mic_for(cfg, mode))
+        return state
+
+    @staticmethod
+    def _voice_mic_for(cfg, mode):
+        """语音 (v1): 本方案的 voice_mic_device; 语音V2: 语音库里的 mic (全局)。None = 系统默认。"""
+        if mode == 'v2':
+            from core import voice_library
+            return voice_library.load().get('mic') or None
+        return cfg.get('voice_mic_device') or None
+
+    def _on_toolbar_mic_changed(self, name):
+        """工具栏语音页选了麦克风: 两个版本一起改 (本方案 voice_mic_device + 语音库 mic)。"""
+        from core import voice_library
+        cfg = self._scene.get_config()
+        if cfg is not None:
+            cfg['voice_mic_device'] = name or None
+            self._scene.save_config()
+        lib = voice_library.load()
+        lib['mic'] = name or ''
+        voice_library.save(lib)
+        dlg = self._dlg_voice_test
+        if dlg is not None and hasattr(dlg, 'set_mic'):        # 旧版「测试」弹窗开着: 换麦克风重新开始听
+            try:
+                dlg.set_mic(name)
+            except RuntimeError:
+                pass
+        logger.info("Voice microphone: %s", name or 'system default')
+
+    def _voice2_lang_ok(self, cfg) -> bool:
+        """语音V2 + 录音语言英文 + 英文包没装: 不开语音, 提示一下 (编辑模式打开语音映射时会引导下载)。"""
+        from core import voice_library
+        if voice_library.voice_mode(cfg or {}) != 'v2':
+            return True
+        lang = voice_library.current_lang()
+        if voice_library.lang_ready(lang):
+            return True
+        self._toast.show_toast(ui_text('语音V2 英文包还没装，语音没有开启。在语音映射里可以下载。',
+                                       'The Voice V2 English pack is not installed, so voice is off. Get it in Voice Mapping.'))
+        logger.warning("Voice V2: recording language %s but its pack is missing; voice not started", lang)
+        return False
+
+    def _voice_share_allowed(self):
+        """Official builds only: the open-source build has no server address."""
+        from core import cloud
+        return bool(getattr(cloud, 'BASE_URL', ''))
+
+    def _on_voice_mode_requested(self, mode: str):
+        cfg = self._scene.get_config()
+        if cfg is None:
+            return
+        if mode == 'v2' and cfg.get('voice_mode') != 'v2':
+            from core import voice_share
+            if voice_share.consent() is None and self._voice_share_allowed():
+                from views.voice2_dialogs import ConsentDialog
+                from PyQt6.QtWidgets import QDialog
+                agreed = ConsentDialog(self).exec() == QDialog.DialogCode.Accepted
+                voice_share.set_consent(agreed)
+                telemetry.feature('voice2.share_' + ('yes' if agreed else 'no'))
+        cfg['voice_mode'] = 'v2' if mode == 'v2' else 'v1'
+        self._scene.save_config()
+        telemetry.feature('voice.mode_' + cfg['voice_mode'])
+        if cfg['voice_mode'] != 'v2':
+            self._refresh_voice_state()
+            return
+        if self._refresh_voice_state() != 'ready':
+            self._open_voice2_download()
+        if self._refresh_voice_state() == 'ready':
+            from core import voice_library
+            from views.voice2_dialogs import ensure_lang_pack
+            lang = voice_library.current_lang()
+            if lang == 'en' and not voice_library.lang_ready(lang):
+                ensure_lang_pack(self, lang)          # 英文: 模组下完接着下英文包
+            if not voice_library.entries_of(voice_library.load(), lang) and self._voice2_guide():
+                self._open_voice2_mapping()
+
+    def _voice2_guide(self) -> bool:
+        """语音V2 新手引导 (语音库还没有口令时): 环境音 → 口令 → 批量录音。True = 接着去语音映射。"""
+        from views.voice2_dialogs import VoiceOnboardingDialog
+        dialog = VoiceOnboardingDialog(self)
+        dialog.exec()
+        telemetry.feature('voice2.guide_' + ('done' if dialog.go_mapping else 'closed'))
+        return dialog.go_mapping
+
+    def _open_voice2_download(self):
+        from views.camera_addon_dialog import Voice2AddonDialog
+        dialog = Voice2AddonDialog(self)
+        dialog.installed.connect(self._refresh_voice_state)
+        dialog.exec()
+        self._refresh_voice_state()
+
+    def _all_profile_configs(self) -> dict:
+        from core.config_manager import list_profiles, load_profile, get_active_profile_name
+        out = {}
+        active = get_active_profile_name()
+        for name in list_profiles():
+            try:
+                out[name] = self._scene.get_config() if name == active else load_profile(name)
+            except Exception:
+                logger.exception('load profile %s failed', name)
+        return out
+
+    def _open_voice_test(self, mode: str):
+        telemetry.feature('voice.test_' + mode)
+        if self._dlg_voice_test and self._dlg_voice_test.isVisible():
+            self._dlg_voice_test.close()
+        cfg = self._scene.get_config() or {}
+        if mode == 'v2':
+            from views.voice2_dialogs import Voice2TestDialog
+            from core import voice_share
+            dialog = Voice2TestDialog(cfg, self, share=voice_share.enabled() and self._voice_share_allowed())
+        else:
+            from views.voice_test_settings_dialog import VoiceTestSettingsDialog
+            dialog = VoiceTestSettingsDialog(cfg, self)
+            dialog.settings_changed.connect(self._on_voice_test_settings)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_voice_test'))
+        self._dlg_voice_test = dialog
+        dialog.show()
+
+    def _on_voice_test_settings(self, values: dict):
+        cfg = self._scene.get_config()
+        if cfg is None:
+            return
+        for key in ('voice_mic_device', 'voice_chunk_size', 'voice_language'):
+            cfg[key] = values.get(key)
+        cfg['voice_language'] = cfg['voice_language'] or 'zh-CN'
+        self._scene.save_config()
+        self._refresh_voice_state()                 # 工具栏语音页的麦克风跟着变
+
+    def _open_voice2_mapping(self):
+        telemetry.feature('voice2.mapping')
+        if self._dlg_voice2 and self._dlg_voice2.isVisible():
+            self._dlg_voice2.raise_()
+            return
+        from core import voice_library
+        from views.voice2_dialogs import ensure_lang_pack
+        lang = voice_library.current_lang()           # 界面换成英文后第一次进来也会走到这里
+        if lang == 'en' and not voice_library.lang_ready(lang) and not ensure_lang_pack(self, lang):
+            pass                                        # 没装英文包: 直接打开, 用户可以在顶部切回中文
+        elif not voice_library.entries_of(voice_library.load(), lang) and not self._voice2_guide():
+            return                                      # 这个语言还没有口令: 先走新手引导
+        cfg = self._scene.get_config() or {}
+        from views.voice2_mapping_dialog import Voice2MappingDialog
+        dialog = Voice2MappingDialog(cfg, self._all_profile_configs(), self, xmacros=cfg.get('xmacros', []),
+                                     apps=cfg.get('apps', []), recenter_targets=self._scene.list_recenter_targets())
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.destroyed.connect(lambda: self._on_dialog_destroyed('_dlg_voice2'))
+        dialog.xmacros_changed.connect(self._on_xmacros_changed)
+        dialog.apps_changed.connect(self._on_apps_changed)
+        dialog.settings_saved.connect(self._on_voice2_mapping_saved)
+        self._dlg_voice2 = dialog
+        dialog.show()
+
+    def _on_voice2_mapping_saved(self):
+        dialog = self.sender()
+        cfg = self._scene.get_config()
+        if not dialog or cfg is None:
+            return
+        result = dialog.get_result()
+        cfg['voice2_bindings'] = result.get('voice2_bindings', {})
+        cfg['voice2_phrases'] = result.get('voice2_phrases', {})            # 口令文字: 换电脑后可补录
+        cfg['voice_auto_start'] = bool(result.get('voice_auto_start', True))   # 底栏「运行时启用语音」
+        self._scene.save_config()
+        logger.info("Voice V2 mapping saved: %d phrases", len(cfg['voice2_bindings']))
+
+    def _open_voice2_library(self):
+        telemetry.feature('voice2.library')
+        from views.voice2_dialogs import LibraryDialog
+        dialog = LibraryDialog(self._all_profile_configs(), self)
+        dialog.exec()
+
     def _on_voice_settings_saved(self):
         """语音设置保存后 → 写入 config"""
         dialog = self.sender()
         if dialog and hasattr(dialog, 'get_result'):
             result = dialog.get_result()
             if self._scene.get_config():
+                # 麦克风 / 识别延迟 在「测试」弹窗 (_on_voice_test_settings); 运行时启用语音 在本弹窗底栏
                 self._scene.get_config()['voice_commands'] = result.get('voice_commands', [])
-                self._scene.get_config()['voice_language'] = result.get('voice_language', 'zh-CN')
+                self._scene.get_config()['voice_auto_start'] = bool(result.get('voice_auto_start', True))
                 self._scene.get_config()['voice_enabled'] = result.get('voice_enabled', False)
-                self._scene.get_config()['voice_mic_device'] = result.get('voice_mic_device')
-                self._scene.get_config()['voice_auto_start'] = result.get('voice_auto_start', True)
-                self._scene.get_config()['voice_chunk_size'] = result.get('voice_chunk_size', None)
+                if result.get('voice_language'):          # 编辑器右上角的「识别语言」
+                    self._scene.get_config()['voice_language'] = result['voice_language']
             self._scene.save_config()
             logger.info("Voice settings saved: %d commands", len(result.get('voice_commands', [])))
 
@@ -1601,8 +1879,8 @@ class OverlayWindow(QGraphicsView):
         from core.config_manager import load_hotkeys
         reserved = {str(v).strip().lower() for v in (load_hotkeys() or {}).values()
                     if isinstance(v, str) and v.strip()}
-        # 启用由「我的键盘」的模式决定, 不再有单独开关 (运行时 F2 仍可临时关闭)
-        return config.get('key_remaps', []), True, reserved
+        # 「我的键盘」底栏「运行时启用键盘辅助」(运行时 F2 仍可临时关闭)
+        return config.get('key_remaps', []), bool(config.get('key_remap_enabled', True)), reserved
 
     def _refresh_keyboard_overview(self):
         if self._dlg_keyboard and self._dlg_keyboard.isVisible():
@@ -1660,6 +1938,7 @@ class OverlayWindow(QGraphicsView):
         dialog.open_remap.connect(lambda: self._open_key_remap())
         dialog.open_zone_remap.connect(self._open_zone_remap)
         dialog.mode_changed.connect(self._on_key_remap_mode_changed)
+        dialog.enabled_changed.connect(self._on_key_remap_enabled_changed)
         dialog.zones_changed.connect(self._on_key_zones_changed)
         self._dlg_keyboard = dialog
         dialog.show()
@@ -1671,6 +1950,14 @@ class OverlayWindow(QGraphicsView):
             config['key_remap_mode'] = mode
             self._scene.save_config()
         logger.info("Key remap mode: %s", mode)
+
+    def _on_key_remap_enabled_changed(self, enabled: bool):
+        """我的键盘: 运行时启用键盘辅助, 按方案立即保存"""
+        config = self._scene.get_config()
+        if config is not None:
+            config['key_remap_enabled'] = bool(enabled)
+            self._scene.save_config()
+        logger.info("Key remap enabled: %s", enabled)
 
     def _on_key_zones_changed(self, zones: list):
         config = self._scene.get_config()
@@ -1688,7 +1975,6 @@ class OverlayWindow(QGraphicsView):
         config = self._scene.get_config()
         if config is not None:
             config['key_remaps'] = result.get('key_remaps', [])
-            config['key_remap_enabled'] = True
         self._scene.save_config()
         logger.info("Key remaps saved: %d entries", len(result.get('key_remaps', [])))
         self._refresh_keyboard_overview()
@@ -1826,12 +2112,11 @@ class OverlayWindow(QGraphicsView):
         if self._current_mode == 'edit':
             self._edit_toolbar.show()
             return
-        # 运行模式: 工具栏仅在未被隐藏时显示; 悬浮球按折叠状态恢复
-        cfg = self._scene.get_config() or {}
-        if not cfg.get('run_toolbar_hidden', False):
-            self._run_toolbar.show()
+        # 运行模式: 收起着就只显示悬浮球, 否则显示工具栏
         if self._run_collapsed:
             self._collapsed_bubble.show()
+        else:
+            self._run_toolbar.show()
 
     # ── 事件处理 ──
 
@@ -1886,13 +2171,148 @@ class OverlayWindow(QGraphicsView):
         view_pos = self.mapFromGlobal(global_pos)
         scene_pos = self.mapToScene(view_pos)
         item = self._scene.itemAt(scene_pos, self.transform())
-        self._pt_manager.update_smart_passthrough(item is not None)
+        # 编辑模式按住 Ctrl (或框选拖到一半): 空白处暂时不穿透, 才接得到框选的拖动
+        capture = self._current_mode == 'edit' and (self._marquee is not None or self._ctrl_held())
+        self._pt_manager.update_smart_passthrough(item is not None or capture)
+        self._poll_escape()
+
+    def _poll_escape(self):
+        """编辑模式下覆盖层不抢焦点 (WS_EX_NOACTIVATE), 收不到按键事件; 有选中时轮询 Esc 来取消。"""
+        down = bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)     # VK_ESCAPE
+        was, self._esc_was_down = getattr(self, '_esc_was_down', False), down
+        if down and not was and self._current_mode == 'edit' and self._has_selection():
+            self._clear_selection()
+
+    def _update_selection_tip(self):
+        """有选中时在编辑工具栏上方说明: 选中了什么 + 怎么多选 / 取消; 没选中就不显示。"""
+        if self._current_mode != 'edit':
+            self._edit_toolbar.set_status_tip('')
+            return
+        from PyQt6 import sip
+        buttons = [it for it in self._scene.button_items
+                   if not sip.isdeleted(it) and it.scene() is self._scene and it.isSelected()]
+        wheel = getattr(self._scene, 'wheel_selected', False)
+        count = len(buttons) + (1 if wheel else 0)
+        if count == 0:
+            self._edit_toolbar.set_status_tip('')
+            return
+        if count > 1:
+            main = t('selection.tip_many', n=count)
+        elif wheel:
+            main = t('selection.tip_wheel')
+        else:
+            main = t('selection.tip_one', name=getattr(buttons[0].data, 'name', '') or t('selection.unnamed'))
+        self._edit_toolbar.set_status_tip(f"{main} · {t('selection.tip_help')}")
+
+    def _has_selection(self) -> bool:
+        return bool(self._scene.selectedItems()) or getattr(self._scene, 'wheel_selected', False)
+
+    def _clear_selection(self):
+        self._scene.clearSelection()
+        if hasattr(self._scene, 'set_wheel_selected'):
+            self._scene.set_wheel_selected(False)
+
+    @staticmethod
+    def _ctrl_held() -> bool:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x11) & 0x8000)     # VK_CONTROL
+
+    # ── 编辑模式框选 (scene/selection_visuals.py) ──
+    # 编辑模式下空白处是穿透的 (编辑时还能直接点游戏), 按下到不了蛋挞; 所以框选要按住 Ctrl:
+    # Ctrl + 空白处拖动 > 5px = 框选 (替换原选中); Ctrl + 空白处轻点 = 取消选中, 不转发给游戏。
+    MARQUEE_DRAG_PX = 5
+
+    def _selection(self):
+        if getattr(self, '_selection_visuals', None) is None:
+            from scene.selection_visuals import SelectionVisuals
+            self._selection_visuals = SelectionVisuals(self._scene)
+        return self._selection_visuals
+
+    def _marquee_update(self, view_pos):
+        from PyQt6.QtCore import QRectF
+        m = self._marquee
+        if not m['dragging']:
+            if (view_pos - m['origin']).manhattanLength() < self.MARQUEE_DRAG_PX:
+                return
+            from scene.selection_visuals import MarqueeRect
+            m['dragging'] = True
+            m['rect'] = MarqueeRect()
+            self._scene.addItem(m['rect'])
+        a, b = self.mapToScene(m['origin']), self.mapToScene(view_pos)
+        rect = QRectF(a, b).normalized()
+        m['rect'].setRect(rect)
+        from scene.selection_visuals import selection_rect
+        for item in self._scene.button_items:
+            hit = rect.intersects(selection_rect(item))
+            item.setSelected(hit or item in m['keep'])
+        wheel = self._scene.wheel_rect() if hasattr(self._scene, 'wheel_rect') else None
+        if wheel is not None:
+            self._scene.set_wheel_selected(rect.intersects(wheel))
+
+    def _marquee_finish(self, event):
+        m, self._marquee = self._marquee, None
+        if m['dragging']:
+            if m['rect'] is not None:
+                self._scene.removeItem(m['rect'])
+            return
+        self._clear_selection()                # Ctrl + 轻点空白: 取消选中
+
+    def mouseMoveEvent(self, event):
+        if getattr(self, '_marquee', None) is not None:
+            self._marquee_update(event.pos())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+        if self._current_mode == 'edit' and event.buttons() & Qt.MouseButton.LeftButton:
+            if getattr(self, '_wheel_follow', False):
+                self._scene.update_wheel_drag(self.mapToScene(event.pos()))   # 选中的轮盘跟着按钮走
+            self._selection().update_box()          # 整组拖动时外框跟着走
+
+    def mouseReleaseEvent(self, event):
+        if getattr(self, '_marquee', None) is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._marquee_finish(event)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+        if getattr(self, '_wheel_follow', False):
+            self._wheel_follow = False
+            self._scene.end_wheel_drag()
+        if self._current_mode == 'edit':
+            self._selection().update_box()
 
     def mousePressEvent(self, event):
         """智能穿透: 空白区域的点击转发到底层窗口（轮询间隙兜底）"""
         scene_pos = self.mapToScene(event.pos())
         item = self._scene.itemAt(scene_pos, self.transform())
 
+        if (item is None and self._current_mode == 'edit' and event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self._selection()
+            self._marquee = {'origin': event.pos(), 'global': event.globalPosition().toPoint(),
+                             'dragging': False, 'rect': None, 'keep': set()}
+            event.accept()
+            return
+        if item is not None and self._current_mode == 'edit' and event.button() == Qt.MouseButton.LeftButton:
+            self._selection()
+            ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            if self._scene.is_wheel_part(item):
+                if ctrl:                                   # Ctrl + 点轮盘: 加选 / 取消整个轮盘
+                    self._scene.set_wheel_selected(not self._scene.wheel_selected)
+                    event.accept()
+                    return
+                if not self._scene.wheel_selected:         # 单击没选中的轮盘 = 只选它 (和按钮一致), 再拖就是移动
+                    self._scene.clearSelection()
+                    self._scene.set_wheel_selected(True)
+            else:
+                button = item
+                while button is not None and button not in self._scene.button_items:
+                    button = button.parentItem()
+                if button is not None:
+                    if not ctrl and not button.isSelected():
+                        self._scene.set_wheel_selected(False)      # 点没选中的按钮 = 只选它 (Qt 清其他按钮)
+                    elif not ctrl and self._scene.wheel_selected:
+                        # 拖选中的按钮: Qt 带着其他选中按钮走, 轮盘由这里带
+                        self._scene.begin_wheel_drag(scene_pos, move_buttons=False)
+                        self._wheel_follow = True
         if item is None:
             if self._cursor_input.independent:
                 # A logical empty-space click must not be reinjected at the
@@ -1908,9 +2328,11 @@ class OverlayWindow(QGraphicsView):
 
     def closeEvent(self, event):
         """关闭时保存配置并退出进程"""
+        self._close_config_brush()
         self._smart_pt_timer.stop()
         self._pointer_controller.stop()
         self._run_controller.stop()
+        self._run_controller.shutdown_gamepad_assist()   # 还原真手柄 (常驻接管到退出为止)
         release_all_keys()  # 兜底释放所有残留按键，防止卡键
         uninstall_wheel_hook()
         # 显式拔出虚拟手柄 (防止下次启动 ViGEmBus bus 累积 ghost 设备)
@@ -1945,4 +2367,9 @@ class OverlayWindow(QGraphicsView):
         QApplication.quit()
 
     def keyPressEvent(self, event):
+        if (event.key() == Qt.Key.Key_Escape and self._current_mode == 'edit'
+                and self._has_selection()):
+            self._clear_selection()
+            event.accept()
+            return
         super().keyPressEvent(event)

@@ -258,14 +258,20 @@ class BridgeTests(_TempProfiles):
         self.assertIn('没有这个方案', data['error'])
 
     def test_voice_command_warns_when_the_voice_switch_is_off(self):
-        self.call('set_setting', key='voice_enabled', value=False)
+        self.call('set_setting', key='voice_auto_start', value=False)      # 运行时启用语音
         data, error = self.call('add_voice_command', phrase='冲刺', keys='shift')
         self.assertFalse(error)
-        self.assertFalse(data['voice_enabled'])
-        self.assertIn('voice_enabled', data['note'])
-        self.call('set_setting', key='voice_enabled', value=True)
+        self.assertFalse(data['run_enabled'])
+        self.assertIn('voice_auto_start', data['note'])
+        self.call('set_setting', key='voice_auto_start', value=True)
         data, _ = self.call('add_voice_command', phrase='大招', keys='q')
-        self.assertNotIn('voice_enabled', data)
+        self.assertNotIn('run_enabled', data)
+        self.assertNotIn('note', data)
+        # a profile on 语音V2: old commands are added but would not work — say so
+        self.call('set_voice_mode', mode='v2')
+        data, _ = self.call('add_voice_command', phrase='闪避', keys='ctrl')
+        self.assertEqual(data['voice_mode'], 'v2')
+        self.assertIn('map_voice_phrases', data['note'])
 
     def test_history_says_what_each_change_was(self):
         self.call('add_button', type='normal', name='W', x=0, y=0)
@@ -328,17 +334,101 @@ class BridgeTests(_TempProfiles):
         self.assertEqual(config.load_profile('A')['buttons'], [])
 
     def test_batch_voice_commands(self):
-        self.call('set_setting', key='voice_enabled', value=False)
+        self.call('set_setting', key='voice_auto_start', value=False)
         data, error = self.call('add_voice_commands', commands=[{'phrase': '冲刺', 'keys': 'shift', 'action': 'press'},
                                                                 {'phrase': '停', 'keys': 'shift', 'action': 'release'},
                                                                 {'phrase': '跳', 'keys': 'space'}])
         self.assertFalse(error, data)
         self.assertEqual(data['count'], 3)
-        self.assertFalse(data['voice_enabled'])                 # one warning for the whole batch
+        self.assertFalse(data['run_enabled'])                   # one warning for the whole batch
         self.assertEqual([v['phrase'] for v in config.load_profile('A')['voice_commands']], ['冲刺', '停', '跳'])
         data, error = self.call('add_voice_commands', commands=[{'phrase': '蹲'}])
         self.assertIn('缺少参数：keys', data['error'])
         data, error = self.call('add_voice_commands', commands=[{'phrase': str(i), 'keys': 'a'} for i in range(51)])
+        self.assertTrue(error)
+
+
+class Voice2ToolTests(_TempProfiles):
+    """语音V2 over MCP: phrases are found by words or id; words not recorded yet become 待补录."""
+
+    def setUp(self):
+        super().setUp()
+        from core import voice_library as vl
+        self.vl = vl
+        self.lib_dir = os.path.join(self.dir, 'settings')
+        self.vpatch = patch.object(vl, '_settings_dir', lambda: self.lib_dir)
+        self.vpatch.start()
+        lib = vl.default_library()
+        lib['lang'] = 'zh'
+        lib['entries'] = [{'id': 'jump01', 'text': '跳', 'lang': 'zh', 'takes': ['a.wav', 'b.wav', 'c.wav']},
+                          {'id': 'run001', 'text': 'run', 'lang': 'en', 'takes': ['d.wav', 'e.wav', 'f.wav']}]
+        vl.save(lib)
+
+    def tearDown(self):
+        self.vpatch.stop()
+        super().tearDown()
+
+    def test_tools_listed_and_api_2(self):
+        names = [t['name'] for t in self.rpc('tools/list')['result']['tools']]
+        for name in ('list_voice_phrases', 'set_voice_mode', 'map_voice_phrases', 'unmap_voice_phrase'):
+            self.assertIn(name, names)
+        self.assertEqual(mcp_tools.MCP_API, 2)
+
+    def test_map_recorded_and_pending_then_unmap_and_undo(self):
+        data, _ = self.call('list_voice_phrases')
+        self.assertEqual(data['voice_mode'], 'v1')
+        self.assertEqual([p['text'] for p in data['phrases']], ['跳'])           # recording language only
+        self.assertIsNone(data['phrases'][0]['mapping'])
+        self.assertTrue(any('set_voice_mode' in n for n in data['notes']))
+        data, error = self.call('set_voice_mode', mode='v2')
+        self.assertFalse(error, data)
+        data, error = self.call('map_voice_phrases', mappings=[
+            {'phrase': '跳', 'keys': 'space'},
+            {'phrase': '冲刺', 'keys': 'shift', 'action': 'auto', 'hold': 'cancel'},
+            {'phrase': '停', 'keys': 'cancel:all'},
+            {'phrase': '回来', 'keys': 'recenter'}])
+        self.assertFalse(error, data)
+        self.assertEqual(data['new_pending'], 3)
+        self.assertTrue(any('补录' in n for n in data['notes']))
+        c = config.load_profile('A')
+        self.assertEqual(c['voice2_bindings']['jump01'], {'keys': 'space', 'action': 'click', 'mode': 'key'})
+        dash = next(k for k, p in c['voice2_phrases'].items() if p['text'] == '冲刺')
+        self.assertEqual(c['voice2_bindings'][dash]['hold'], 'cancel')
+        stop = next(k for k, p in c['voice2_phrases'].items() if p['text'] == '停')
+        self.assertEqual((c['voice2_bindings'][stop]['keys'], c['voice2_bindings'][stop]['mode']), ('cancel:all', 'cancel'))
+        back = next(k for k, p in c['voice2_phrases'].items() if p['text'] == '回来')
+        self.assertEqual(c['voice2_bindings'][back]['keys'], 'recenter:screen')
+        # the app sees them as 待补录, and mapping the same words again reuses the id
+        self.assertEqual(sorted(p['text'] for p in self.vl.pending(c)), sorted(['冲刺', '停', '回来']))
+        data, _ = self.call('map_voice_phrases', mappings=[{'phrase': '冲刺', 'keys': 'shift', 'action': 'press'}])
+        self.assertEqual(data['new_pending'], 0)
+        self.assertEqual(config.load_profile('A')['voice2_bindings'][dash]['action'], 'press')
+        data, _ = self.call('list_voice_phrases')
+        self.assertEqual(data['phrases'][0]['mapping']['keys'], 'space')
+        self.assertEqual(len(data['pending']), 3)
+        desc, _ = self.call('describe_profile')
+        self.assertEqual(desc['voice']['voice_mode'], 'v2')
+        self.assertEqual(desc['voice2']['mapped_count'], 4)
+        data, error = self.call('unmap_voice_phrase', phrase='跳')
+        self.assertFalse(error, data)
+        self.assertNotIn('jump01', config.load_profile('A')['voice2_bindings'])
+        data, _ = self.call('recent_changes')
+        self.assertEqual(data['changes'][0]['what'], '清除语音V2 口令「跳」')
+        self.call('undo_last_change')
+        self.assertIn('jump01', config.load_profile('A')['voice2_bindings'])
+
+    def test_bad_items_change_nothing(self):
+        for item, word in (({'phrase': '跳', 'keys': 'space', 'action': 'hold'}, 'action'),
+                           ({'phrase': 'jump', 'keys': 'space'}, '录音语言'),
+                           ({'phrase': '跳', 'keys': 'cancel:some'}, 'cancel:last'),
+                           ({'phrase': '跳', 'keys': 'q', 'action': 'auto', 'long': 'repeat', 'repeat_ms': 5}, 'repeat_ms'),
+                           ({'phrase': '跳', 'keys': 'q', 'colour': 'red'}, 'colour')):
+            data, error = self.call('map_voice_phrases', mappings=[{'phrase': '蹲', 'keys': 'ctrl'}, item])
+            self.assertTrue(error, item)
+            self.assertIn(word, data['error'])
+            self.assertIn('第 2 项', data['error'])
+        self.assertFalse(config.load_profile('A').get('voice2_bindings'))
+        data, error = self.call('unmap_voice_phrase', phrase='跳')
         self.assertTrue(error)
 
 

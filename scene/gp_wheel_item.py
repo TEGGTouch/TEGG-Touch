@@ -200,6 +200,20 @@ class GpWheelItem(QGraphicsObject):
         path.addRect(QRectF(0, 0, self.data.w, self.data.w))
         return path
 
+    def theme_color(self) -> QColor:
+        """选中 / 配置刷发光用的主题色: 方向盘基色。"""
+        from core import button_theme
+        fam = (button_theme.derive_shades(self._preview_color) if getattr(self, '_preview_color', None)
+               else button_theme.wheel())
+        return QColor(fam['border'])
+
+    def selection_path(self) -> QPainterPath:
+        """选中效果 / 框选用的轮廓: 中央方形 + 两侧 LT/RT (命中形状只有方形, 不能拿来画选中)。"""
+        bar_w = self._bar_width()
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(-bar_w + 4, 0, self.data.w + 2 * bar_w - 8, self.data.w), 8, 8)
+        return path
+
     def rect_center_local(self) -> QPointF:
         return QPointF(self.data.w / 2, self.data.w / 2)
 

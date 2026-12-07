@@ -163,6 +163,40 @@ class PrivacyPage(QWidget):
         actions.addWidget(policy)
         actions.addStretch()
         v.addLayout(actions)
+        # 语音V2 录音共享 (单独同意, 与使用统计无关; 默认不共享)
+        vcard = QFrame()
+        vcard.setObjectName('privvoice')
+        vcard.setStyleSheet(f'QFrame#privvoice {{ background: {RECESSED_BG}; border-radius: 8px; }}')
+        vc = QVBoxLayout(vcard)
+        vc.setContentsMargins(18, 14, 18, 16)
+        vc.setSpacing(8)
+        vrow = QHBoxLayout()
+        vtext = QVBoxLayout()
+        vtext.setSpacing(3)
+        vtext.addWidget(_label(ui_text('共享语音V2 录音', 'Share Voice V2 recordings'), fn, 15, 'white', True))
+        vtext.addWidget(_label(ui_text('只共享语音库里你录的口令、环境音和测试窗口里的录音，用来改进识别。'
+                                       '游戏中的声音从不上传。',
+                                       'Only the phrases you record in the voice library, the ambient clip and test-window clips, '
+                                       'to improve recognition. In-game audio is never uploaded.'), fn))
+        vrow.addLayout(vtext, 1)
+        self._von = QPushButton(ui_text('共享', 'Share'))
+        self._voff = QPushButton(ui_text('不共享', 'Off'))
+        for b in (self._von, self._voff):
+            b.setFont(_make_font(fn, 13, bold=True))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(30)
+        self._vswitch = SegmentedControl({'on': self._von, 'off': self._voff})
+        self._vswitch.setFixedWidth(170)
+        self._von.clicked.connect(lambda: self._set_voice(True))
+        self._voff.clicked.connect(lambda: self._set_voice(False))
+        vrow.addWidget(self._vswitch, 0, Qt.AlignmentFlag.AlignTop)
+        vc.addLayout(vrow)
+        vdel = _button(ui_text('删除已上传的语音录音', 'Delete uploaded voice recordings'))
+        vdel.clicked.connect(self._delete_voice)
+        vc.addWidget(vdel, 0, Qt.AlignmentFlag.AlignLeft)
+        v.addWidget(vcard)
+        vcard.setVisible(bool(cloud.BASE_URL))      # 开源版没有服务器地址: 不显示
+
         self._message = _label('', fn, 13, '#BBB')
         self._message.hide()
         v.addWidget(self._message)
@@ -176,6 +210,8 @@ class PrivacyPage(QWidget):
     def refresh(self):
         on = telemetry.enabled()
         self._switch.set_selected('on' if on else 'off')
+        from core import voice_share
+        self._vswitch.set_selected('on' if voice_share.enabled() else 'off')
         install = cloud.get('install')
         self._install.setText(ui_text('匿名安装编号：', 'Anonymous installation id: ') + (install or ui_text('（还没有）', '(none yet)')))
 
@@ -213,5 +249,28 @@ class PrivacyPage(QWidget):
             self._say(ui_text(f'已删除服务器上的 {result} 条记录，并换了一个新的安装编号。',
                               f'Deleted {result} records from the server and started a new installation id.'))
         task = _Task(lambda _p: telemetry.delete_my_data())
+        task.done.connect(done)
+        task.start()
+
+    def _set_voice(self, value):
+        from core import voice_share
+        voice_share.set_consent(value)
+        self.refresh()
+        self._say(ui_text('已开启语音录音共享，谢谢你的帮助。', 'Voice recording sharing is on. Thank you.') if value
+                  else ui_text('已关闭，蛋挞不会再上传语音录音。', 'Off. TEGG Touch will not upload voice recordings.'))
+
+    def _delete_voice(self):
+        from core import voice_share
+        from views.components_page import _Task
+        self._say(ui_text('正在删除…', 'Deleting…'))
+
+        def done(result, error):
+            if sip.isdeleted(self):
+                return
+            if error:
+                self._say(ui_text('删除失败，请检查网络后重试。', 'Could not delete; check your connection.'), error=True)
+                return
+            self._say(ui_text(f'已删除服务器上的 {result} 批语音录音。', f'Deleted {result} batches of voice recordings from the server.'))
+        task = _Task(lambda _p: voice_share.delete_uploaded())
         task.done.connect(done)
         task.start()

@@ -23,7 +23,7 @@ from core import key_zones
 from core.constants import GP_KEY_PREFIX, GP_KEY_TO_LABEL
 from core.i18n import get_font, t
 from views.button_editor_dialog import C_PM_BG, TagInput
-from views.key_remap_dialog import KeyRemapDialog, _make_font
+from views.key_remap_dialog import KeyRemapDialog, _CheckToggle, _make_font
 from views.ui_components import AMBER_BG, AMBER_TEXT, RECESSED_BG, segmented_row, ui_text
 
 UNIT = 40      # px per key unit
@@ -408,6 +408,7 @@ class KeyboardOverviewDialog(QDialog):
     open_remap = pyqtSignal()
     open_zone_remap = pyqtSignal()
     mode_changed = pyqtSignal(str)          # 'single' | 'zone'
+    enabled_changed = pyqtSignal(bool)      # 底栏「运行时启用键盘辅助」(本方案, 立即保存)
     zones_changed = pyqtSignal(list)
 
     def __init__(self, remaps=None, enabled=True, reserved=frozenset(), parent=None,
@@ -424,6 +425,12 @@ class KeyboardOverviewDialog(QDialog):
         width = self._keyboard.width() + 88
         finish_dialog(self, (width, 680), actions=[self._remap_btn],
                       guidance=('悬停查看规则 · 点击键编辑', 'Hover for the rule · click a key to edit'))
+        # 底栏右侧: 启用开关紧挨按钮 (与手柄 / 摄像头辅助同款)
+        footer = getattr(self, '_ui_footer', None)
+        if footer is not None and footer.layout() is not None:
+            index = footer.layout().indexOf(self._remap_btn)
+            footer.layout().insertWidget(index, self._enable)
+            footer.layout().insertSpacing(index + 1, 12)
         self._apply_mode()
 
     # ── layout ──
@@ -476,11 +483,11 @@ class KeyboardOverviewDialog(QDialog):
         self._hint.setFont(_make_font(fn, 12))
         self._hint.setStyleSheet('color: #999; background: transparent;')
         root.addWidget(self._hint)
-        self._banner = QLabel(ui_text('键盘映射目前已关闭（运行时按 F2 可临时开关）。',
-                                      'Key remap is currently off (F2 toggles it while running).'))
-        self._banner.setFont(_make_font(fn, 13))
-        self._banner.setStyleSheet(f'color: {AMBER_BG}; background: transparent;')
-        root.addWidget(self._banner)
+        # 启用开关: __init__ 把它挪到底栏
+        self._enable = _CheckToggle(ui_text('运行时启用键盘辅助', 'Enable Keyboard Assist on run'), fn, True)
+        self._enable.toggled = self._on_enable_toggled
+        self._enable._lbl.setFont(_make_font(fn, 14, bold=True))
+        self._enable.layout().takeAt(self._enable.layout().count() - 1)     # no trailing stretch in the footer
 
         frame = QFrame()
         frame.setObjectName('kbov_board')
@@ -555,11 +562,17 @@ class KeyboardOverviewDialog(QDialog):
         self._zones = key_zones.normalize_zones(zones)
         self.mode = mode if mode in ('single', 'zone') else 'single'
         self._keyboard.set_data(self._remaps, enabled, self._reserved, self._zones, self.mode)
+        self._enable.setChecked(enabled)
         if hasattr(self, '_ui_footer'):
             self._apply_mode()
 
     def set_remaps(self, remaps, enabled=True, reserved=frozenset()):
         self.set_data(remaps, enabled, reserved, self._zones, self.mode)
+
+    def _on_enable_toggled(self):
+        self._enabled = self._enable.isChecked()
+        self._keyboard.set_data(self._remaps, self._enabled, self._reserved, self._zones, self.mode)
+        self.enabled_changed.emit(self._enabled)
 
     def _on_mode(self, mode):
         if mode == self.mode:
@@ -572,7 +585,6 @@ class KeyboardOverviewDialog(QDialog):
     def _apply_mode(self):
         zone = self.mode == 'zone'
         self._mode_seg.set_selected(self.mode)
-        self._banner.setVisible(not self._enabled)
         self._legend.setVisible(not zone)
         self._zone_bar.setVisible(zone)
         self._remap_btn.setText(ui_text('打开区域映射', 'Open Zone Remap') if zone

@@ -200,6 +200,30 @@ class TouchButtonItem(QGraphicsObject):
     def boundingRect(self) -> QRectF:
         return QRectF(0, 0, self.data.w, self.data.h)
 
+    # ── 选中 / 配置刷发光用: 实际外轮廓 + 主题色 (scene/selection_visuals.py) ──
+
+    def selection_path(self) -> QPainterPath:
+        """画出来的那个圆角矩形 (格子往里缩 MARGIN, 圆角按网格; 编辑模式右下直角), 不是整个格子。"""
+        rect = self.boundingRect().adjusted(self.MARGIN, self.MARGIN, -self.MARGIN, -self.MARGIN)
+        gs = self.scene().grid_size if self.scene() else DEFAULT_GRID_SIZE
+        _font_px, btn_r, _charge_r = _GRID_STYLE.get(gs, _GRID_STYLE_DEFAULT)
+        return self._build_btn_path(rect, btn_r, sharp_br=(self._mode == 'edit'))
+
+    def theme_color(self) -> QColor:
+        """这个按钮类型的主题色 (边框色)。"""
+        btn_type = self.data.btn_type
+        if btn_type == 'moba':
+            fam = button_theme.family('moba')
+        elif btn_type == 'profile_switch':
+            fam = button_theme.family('profile_switch')
+        elif btn_type == BTN_TYPE_CENTER_BAND:
+            fam = button_theme.center_band()
+        elif btn_type == BTN_TYPE_GP_BUTTON:
+            fam = button_theme.gamepad()
+        else:
+            fam = button_theme.keyboard()
+        return QColor(fam['border'])
+
     # ── 绘制 ──
 
     def paint(self, painter: QPainter, option, widget=None):

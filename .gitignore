@@ -38,3 +38,5 @@ pack_release_oss.bat
 
 # 摄像头辅助：开发用的识别组件（补充包内容，不进 git）
 .addons-dev/
+# 运行时下载/安装的补充包（源码版运行时装在仓库根目录 addons/，不进 git）
+/addons/

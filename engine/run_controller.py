@@ -16,7 +16,7 @@ import os
 import threading
 import time as _time
 
-from PyQt6.QtCore import QObject, QTimer, QPoint, QRect, pyqtSignal
+from PyQt6.QtCore import QObject, QTimer, QPoint, QRect, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication
 
 from core.input_engine import (
@@ -58,6 +58,25 @@ def _is_alive(item) -> bool:
         return not sip.isdeleted(item)
     except (ImportError, RuntimeError):
         return True
+
+
+def _process_started_at(pid) -> float | None:
+    """进程启动时间 (time.time() 口径); 拿不到返回 None。"""
+    if not pid:
+        return None
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.wintypes.HANDLE
+    handle = k32.OpenProcess(0x1000, False, int(pid))     # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        times = [ctypes.wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(ctypes.wintypes.HANDLE(handle), *(ctypes.byref(t) for t in times)):
+            return None
+        created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return created / 1e7 - 11644473600.0                  # 1601 起的 100ns → Unix 秒
+    finally:
+        k32.CloseHandle(ctypes.wintypes.HANDLE(handle))
 
 
 # WASD 模式 8 扇区 → 方向集映射 (atan2 屏幕坐标, y 向下为正; 索引 = round(angle/45°)%8)
@@ -154,6 +173,9 @@ class RunController(QObject):
         self._gp_replug_hinted = set()   # foreground PIDs already told to re-plug the controller
         # 摄像头辅助 (摄像头 → 手 → 按键 / 指针 / 左摇杆); 只在运行模式且方案启用时存在
         self._cam_assist = None
+        # 运行工具栏胶囊: 本次运行暂停输出的辅助 ('voice' / 'gamepad' / 'camera'; 键盘辅助用 keyboard_hook 自己的开关)
+        # 暂停只切断输出: 语音照常听, 虚拟手柄照常插着 (只发空状态), 摄像头照常开着
+        self._paused = set()
         self._prev_esc = False
         self._profile_epoch = 0
         self._macro_lock = threading.RLock()
@@ -181,6 +203,7 @@ class RunController(QObject):
         self._prev_mmb = False  # 中键
 
         # 原版 holding_btn 模式: 按下时记住按钮，释放时用存储的按钮（光标可能已移走）
+        self._click_repeats = {}      # 连点中的鼠标键: slot ('lclick'…) -> {timer, key, down, token, press}
         self._holding_lclick = None   # (item, key_str) or None
         self._holding_rclick = None
         self._holding_mclick = None
@@ -197,6 +220,8 @@ class RunController(QObject):
         self._active_gp_stick = None  # GpStickItem | None
         # WASD 模式当前按住的方向集 ({'up','down','left','right'} 子集), 用于边沿 press/release
         self._stick_wasd_held: set = set()
+        # 「按住按键」激活的摇杆: 上一帧激活键是否按住 {id(stick): bool} (只认在圈里按下的边沿)
+        self._stick_hold_prev: dict = {}
         # 应用启动冷却 {path: 上次启动时间}, 防长按/连点重复启动
         self._app_cooldown: dict = {}
 
@@ -236,6 +261,10 @@ class RunController(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(input_poll_interval_ms(UPDATE_INTERVAL))
         self._timer.timeout.connect(self._tick)
+        # 编辑模式下手柄辅助的原样转发 (运行模式由 _tick 驱动)
+        self._gp_idle_timer = QTimer(self)
+        self._gp_idle_timer.setInterval(input_poll_interval_ms(UPDATE_INTERVAL))
+        self._gp_idle_timer.timeout.connect(self._idle_gamepad_tick)
 
         # 自动回中
         self._auto_center = False
@@ -246,6 +275,10 @@ class RunController(QObject):
 
         # 语音引擎（延迟创建，仅在配置启用时）
         self._voice_engine = None
+        self._voice_held = []        # keys with a voice long effect (held / 连击) not ended yet, oldest first (取消操作)
+        self._voice_repeats = {}     # keys -> QTimer of a running 连击
+        self._voice_stops = {}       # keys -> QTimer that ends a long effect after stop_s (一段时间后)
+        self._voice_taps = {}        # keys -> QTimer releasing a click held longer than a quick tap
 
     def reload_hotkeys(self):
         """重新加载快捷键配置"""
@@ -270,6 +303,7 @@ class RunController(QObject):
                           为 None 时不启动语音。
         """
         self._active = True
+        self._paused.clear()
         self._hotkeys = load_hotkeys()
         self._auto_center_delay = self._hotkeys.get('auto_center_delay', 1500)
         self._debounce.clear()
@@ -295,17 +329,18 @@ class RunController(QObject):
         # 现扫当前 profile: 有手柄触发才启用虚拟手柄 (方案1, 每次进运行模式重扫一遍,
         # 天然跟随 profile 切换/编辑, 无需维护刷新点)。
         self._gp_enabled = self._profile_uses_gamepad()
-        if self._gp_enabled:
-            # 预建虚拟手柄, 让游戏进入运行模式即能识别到手柄 (而非等首次触发才插)
-            GamepadEngine.get()
-        else:
+        if not self._gp_enabled:
             # 纯键盘/语音 profile: 拔掉上一个手柄 profile 可能残留的虚拟手柄,
             # 否则切到键盘 profile 后游戏仍看到那个虚拟手柄 → 继续误映射。
             GamepadEngine.shutdown_singleton()
 
         # 键盘映射: 现扫当前 profile 的 key_remaps, 有才装钩子
         self._start_key_remap()
+        # 手柄辅助输入先隐藏真手柄、再插虚拟手柄 (顺序反了游戏会继续认真手柄, 见 runtime.start)
         self._start_gamepad_assist()
+        if self._gp_enabled:
+            # 预建虚拟手柄, 让游戏进入运行模式即能识别到手柄 (而非等首次触发才插)
+            GamepadEngine.get()
 
         if self._owns_cursor_input and self._window is not None:
             self.cursor_input.start(QRect(self._window.mapToGlobal(QPoint(0, 0)),
@@ -328,7 +363,9 @@ class RunController(QObject):
             # 区域映射模式: 只用区域 (F1~F12 与快捷键在 zones_to_remaps 里已排除)
             from core.key_zones import zones_to_remaps
             remaps = zones_to_remaps((config or {}).get('key_zones'))
-        # 「我的键盘」里选中的模式即启用; 不再有单独的持久化开关 (F2 仍可在运行时临时关闭)
+        # 「我的键盘」底栏「运行时启用键盘辅助」关掉时不装钩子 (F2 只是运行中的临时开关)
+        if not bool((config or {}).get('key_remap_enabled', True)):
+            remaps = []
         enabled = True
         # 蛋挞自己的快捷键 (F2~F12) 不允许被映射吞掉 —— 否则一旦映射了 F12,
         # 就再也退不出运行模式, 也关不掉映射本身。
@@ -376,8 +413,16 @@ class RunController(QObject):
     # ── 手柄辅助输入 ──
 
     def _start_gamepad_assist(self):
-        """方案启用 + 两个驱动就绪时启动: 隐藏真手柄, 映射到虚拟手柄。"""
-        self._stop_gamepad_assist()
+        """进入运行模式 / 运行中切换方案: 同步常驻的手柄辅助并切到映射。"""
+        self.sync_gamepad_assist()
+
+    def sync_gamepad_assist(self):
+        """手柄辅助输入常驻 (2026-12-02): 方案启用 + 两个驱动就绪时, 不论编辑还是运行模式都接管 —
+        真手柄一直隐藏, 虚拟手柄一直插着; 运行模式按映射输出, 编辑模式原样转发。
+
+        进出运行模式不再隐藏 / 取消隐藏 / 插拔: 游戏只在真正插拔时重新配对手柄, 每次切模式都切换
+        隐藏会让游戏配着一个已经不响应的手柄 (Neyasnoe + Xbox BLE 实测: 只剩右摇杆转视角)。
+        调用时机: 启动、编辑模式下切换方案或保存手柄设置、进入运行模式、运行中切换方案。"""
         try:
             config = self._scene.get_config() if hasattr(self._scene, 'get_config') else {}
         except Exception:
@@ -385,37 +430,74 @@ class RunController(QObject):
         from engine.gamepad_assist_runtime import GamepadAssistRuntime
         mapping = (config or {}).get('gamepad_mapping')
         if not GamepadAssistRuntime.wanted(mapping):
+            self._stop_gamepad_assist()
             return
-        from core import gamepad_assist
-        if gamepad_assist.overall(gamepad_assist.driver_status()) != 'ready':
-            self.gamepad_assist_message.emit('drivers')
+        runtime = self._gp_assist
+        if runtime is None:
+            from core import gamepad_assist
+            if gamepad_assist.overall(gamepad_assist.driver_status()) != 'ready':
+                if self._active:
+                    self.gamepad_assist_message.emit('drivers')
+                return
+            # 传工厂而不是引擎: runtime 先隐藏真手柄, 再调用它插上虚拟手柄
+            runtime = GamepadAssistRuntime(mapping, GamepadEngine.get)
+            try:
+                ok, message = runtime.start()
+            except Exception as e:
+                logger.exception("手柄辅助输入启动失败")
+                ok, message = False, str(e)
+            if not ok:
+                runtime.stop()
+                logger.warning("手柄辅助输入未启动: %s", message)
+                if self._active:
+                    self.gamepad_assist_message.emit('failed')
+                return
+            self._gp_assist = runtime
+        else:
+            self._dispatch_gp_edges(runtime.set_config(mapping))
+        self._dispatch_gp_edges(runtime.set_mode('map' if self._active else 'pass'))
+        if self._active:
+            self._gp_idle_timer.stop()
+            self.gamepad_assist_state_changed.emit(True)
+            self._hint_replug(runtime)
+        else:
+            self._gp_idle_timer.start()
+
+    def _dispatch_gp_edges(self, edges):
+        for action, edge in edges or ():
+            self._smart_trigger(action, edge)
+
+    def _idle_gamepad_tick(self):
+        """编辑模式: 虚拟手柄原样转发真手柄 (不产生按键动作)。"""
+        if self._active or self._gp_assist is None:
+            self._gp_idle_timer.stop()
             return
-        runtime = GamepadAssistRuntime(mapping, GamepadEngine.get())
         try:
-            ok, message = runtime.start()
-        except Exception as e:
-            logger.exception("手柄辅助输入启动失败")
-            ok, message = False, str(e)
-        if not ok:
-            runtime.stop()
-            logger.warning("手柄辅助输入未启动: %s", message)
-            self.gamepad_assist_message.emit('failed')
-            return
-        self._gp_assist = runtime
-        self.gamepad_assist_state_changed.emit(True)
-        self._hint_replug(runtime)
+            self._gp_assist.tick()
+        except Exception:
+            logger.exception("手柄辅助输入 (编辑模式转发) 帧处理失败, 已停止")
+            self._stop_gamepad_assist()
+
+    def shutdown_gamepad_assist(self):
+        """退出蛋挞: 还原真手柄, 拔掉虚拟手柄。"""
+        self._stop_gamepad_assist()
+        GamepadEngine.shutdown_singleton()
 
     def _hint_replug(self, runtime):
-        """HidHide only blocks new opens: a game opened before run mode still reads the real
+        """HidHide only blocks new opens: a game opened before hiding began still reads the real
         controller (stick turns the camera and fires the mapping). Restarting the pad from
-        software does not work (the game vetoes it, 2026-12-01), so ask for a re-plug —
-        once per foreground process, so re-entering run mode over the same game stays quiet."""
+        software does not work (the game vetoes it, 2026-12-01), so ask for a re-plug — only
+        when the foreground program started before hiding did, once per process."""
         if not getattr(runtime, 'hidden_count', 0):
             return
         from core.focus_debug import get_foreground_pid
         pid = get_foreground_pid()
         if pid in self._gp_replug_hinted:
             return
+        hidden_at = getattr(runtime, 'hidden_at', None)
+        started = _process_started_at(pid) if hidden_at else None
+        if started is not None and started > hidden_at:
+            return                     # opened after we hid the pads: it only ever saw the virtual one
         self._gp_replug_hinted.add(pid)
         self.gamepad_assist_message.emit('replug')
 
@@ -429,6 +511,8 @@ class RunController(QObject):
         return keyboard_hook.has_remaps() and keyboard_hook.is_enabled()
 
     def _stop_gamepad_assist(self):
+        """真正停止接管 (方案关闭了手柄辅助 / 切到不用它的方案 / 退出蛋挞): 还原真手柄。"""
+        self._gp_idle_timer.stop()
         runtime, self._gp_assist = self._gp_assist, None
         if runtime is None:
             return
@@ -439,8 +523,31 @@ class RunController(QObject):
         except Exception:
             logger.exception("手柄辅助输入停止失败")
 
+    # ── 运行工具栏胶囊: 本次运行暂停 / 恢复 ──
+    def assist_paused(self, name: str) -> bool:
+        return name in self._paused
+
+    def set_assist_paused(self, name: str, paused: bool):
+        """'voice' / 'gamepad' / 'camera': 暂停 = 松开它正按着的一切, 之后不再输出; 恢复 = 下一帧照常。"""
+        if paused == (name in self._paused):
+            return
+        if not paused:
+            self._paused.discard(name)
+            return
+        self._paused.add(name)
+        try:
+            if name == 'voice':
+                self._voice_release_held('all')
+            elif name == 'gamepad' and self._gp_assist is not None:
+                self._dispatch_gp_edges(self._gp_assist.release())     # 虚拟手柄回到空状态, 不拔
+            elif name == 'camera' and self._cam_assist is not None:
+                for action, edge in self._cam_assist.release():
+                    self._smart_trigger(action, edge)
+        except Exception:
+            logger.exception("暂停 %s 时松开按键失败", name)
+
     def _poll_gamepad_assist(self):
-        if self._gp_assist is None:
+        if self._gp_assist is None or 'gamepad' in self._paused:
             return
         try:
             for action, edge in self._gp_assist.tick():
@@ -517,7 +624,7 @@ class RunController(QObject):
             logger.exception("摄像头辅助停止失败")
 
     def _poll_camera_assist(self):
-        if self._cam_assist is None:
+        if self._cam_assist is None or 'camera' in self._paused:
             return
         try:
             for action, edge in self._cam_assist.tick():
@@ -529,13 +636,15 @@ class RunController(QObject):
     def stop(self):
         """退出运行模式"""
         self._active = False
+        self._paused.clear()
         with self._macro_lock:
             self._profile_epoch += 1
         self._profile_transition = False
         self._profile_request_pending = False
         self._switch_hover_guard = None
         self._end_moba_lock(absorb=False)
-        self._stop_gamepad_assist()
+        if self._gp_assist is not None:
+            self.gamepad_assist_state_changed.emit(False)   # 运行工具栏状态; 接管本身继续 (编辑模式转发)
         self._stop_camera_assist()
         self._timer.stop()
         if self._owns_cursor_input:
@@ -553,12 +662,14 @@ class RunController(QObject):
                 item._hover_sm.leave()
             if hasattr(item, 'set_visual_state'):
                 item.set_visual_state('normal')
-        # 释放所有 holding 的点击键
-        for holding in (self._holding_lclick, self._holding_rclick, self._holding_mclick):
+        # 释放所有 holding 的点击键 (连点中的先停掉连点)
+        for slot, holding in (('lclick', self._holding_lclick), ('rclick', self._holding_rclick),
+                              ('mclick', self._holding_mclick)):
             if holding:
                 _item, _key = holding
                 if _is_alive(_item):
-                    self.on_action_triggered(_item.data, _key, 'r')
+                    self._release_click_slot(slot, _item.data, _key)
+        self._stop_click_repeats()
         self._holding_lclick = None
         self._holding_rclick = None
         self._holding_mclick = None
@@ -583,6 +694,15 @@ class RunController(QObject):
         gp = GamepadEngine.get() if self._gp_enabled else None
         if gp is not None:
             gp.release_all()
+        if self._gp_assist is not None:
+            # 手柄辅助常驻: 切到原样转发, 虚拟手柄和隐藏都不动 (见 sync_gamepad_assist)
+            self._dispatch_gp_edges(self._gp_assist.set_mode('pass'))
+            self._gp_idle_timer.start()
+        else:
+            # 没有手柄辅助时拔掉虚拟手柄: 留着的话游戏同时看到真手柄和闲着的虚拟手柄,
+            # 有的游戏会乱 (Neyasnoe: 只剩右摇杆转视角, 走路和按键失灵; 2026-12-02 实测)
+            GamepadEngine.shutdown_singleton()
+            self._gp_enabled = False
 
     # ── 获取光标下的 item ──
 
@@ -625,10 +745,13 @@ class RunController(QObject):
             if hasattr(item, 'set_visual_state'):
                 item.set_visual_state('normal')
         self._poll_hover_item = None
+        self._stop_click_repeats()
         for attr in ('_holding_lclick', '_holding_rclick', '_holding_mclick'):
             held = getattr(self, attr)
             if held:
-                if getattr(getattr(held[0], 'data', None), 'btn_type', '') == 'profile_switch':
+                if attr[9:] in self._click_repeats:
+                    pass                                   # 已在上面停掉
+                elif getattr(getattr(held[0], 'data', None), 'btn_type', '') == 'profile_switch':
                     self.on_action_triggered(held[0].data, held[1], 'r')
                 else:
                     self._smart_trigger(held[1], 'r')
@@ -826,26 +949,26 @@ class RunController(QObject):
                 click_key = getattr(active_item.data, 'lclick', '')
                 if click_key:
                     self._holding_lclick = (active_item, click_key)
-                    self.on_action_triggered(active_item.data, click_key, 'p')
+                    self._press_click_slot('lclick', active_item.data, click_key)
                     active_item.set_visual_state('active_left')
             if rmb and not self._prev_rmb:
                 rclick_key = getattr(active_item.data, 'rclick', '')
                 if rclick_key:
                     self._holding_rclick = (active_item, rclick_key)
-                    self.on_action_triggered(active_item.data, rclick_key, 'p')
+                    self._press_click_slot('rclick', active_item.data, rclick_key)
                     active_item.set_visual_state('active_right')
             if mmb and not self._prev_mmb:
                 mclick_key = getattr(active_item.data, 'mclick', '')
                 if mclick_key:
                     self._holding_mclick = (active_item, mclick_key)
-                    self.on_action_triggered(active_item.data, mclick_key, 'p')
+                    self._press_click_slot('mclick', active_item.data, mclick_key)
                     active_item.set_visual_state('active_middle')
 
         # ── 释放检测: 用存储的 holding 按钮（光标可能已移走）→ trigger 'r' ──
         if not lmb and self._prev_lmb and self._holding_lclick:
             h_item, h_key = self._holding_lclick
             if _is_alive(h_item):
-                self.on_action_triggered(h_item.data, h_key, 'r')
+                self._release_click_slot('lclick', h_item.data, h_key)
                 if hasattr(h_item, '_hover_sm') and h_item._hover_sm.is_active:
                     h_item.set_visual_state('hover')
                 else:
@@ -854,14 +977,14 @@ class RunController(QObject):
         if not rmb and self._prev_rmb and self._holding_rclick:
             h_item, h_key = self._holding_rclick
             if _is_alive(h_item):
-                self.on_action_triggered(h_item.data, h_key, 'r')
+                self._release_click_slot('rclick', h_item.data, h_key)
                 if hasattr(h_item, 'set_visual_state'):
                     h_item.set_visual_state('hover' if (hasattr(h_item, '_hover_sm') and h_item._hover_sm.is_active) else 'normal')
             self._holding_rclick = None
         if not mmb and self._prev_mmb and self._holding_mclick:
             h_item, h_key = self._holding_mclick
             if _is_alive(h_item):
-                self.on_action_triggered(h_item.data, h_key, 'r')
+                self._release_click_slot('mclick', h_item.data, h_key)
                 if hasattr(h_item, 'set_visual_state'):
                     h_item.set_visual_state('hover' if (hasattr(h_item, '_hover_sm') and h_item._hover_sm.is_active) else 'normal')
             self._holding_mclick = None
@@ -1069,6 +1192,8 @@ class RunController(QObject):
                 self._holding_xbuttons[btn_name] = (item, key_val, False)
                 if getattr(item.data, 'btn_type', '') == 'profile_switch':
                     self.on_action_triggered(item.data, key_val, action)
+                elif self._click_repeat_timing(item.data, btn_name):
+                    self._start_click_repeat(btn_name, key_val, *self._click_repeat_timing(item.data, btn_name))
                 else:
                     trigger(key_val, action)
                 item.set_visual_state(f'active_{btn_name}')
@@ -1078,7 +1203,9 @@ class RunController(QObject):
         if held is None:
             return
         item, key, smart = held
-        if getattr(getattr(item, 'data', None), 'btn_type', '') == 'profile_switch':
+        if btn_name in self._click_repeats:
+            self._stop_click_repeat(btn_name)
+        elif getattr(getattr(item, 'data', None), 'btn_type', '') == 'profile_switch':
             self.on_action_triggered(item.data, key, 'r')
         else:
             (self._smart_trigger if smart else trigger)(key, 'r')
@@ -1142,6 +1269,73 @@ class RunController(QObject):
                else data.hover)
         if key:
             self._smart_trigger(key, 'p')
+
+    # ── 连点 (core/click_repeat.py): 按住鼠标键期间按间隔反复点击该字段的动作 ──
+    def _click_repeat_timing(self, data, field):
+        if getattr(data, 'btn_type', '') in ('profile_switch', BTN_TYPE_MOBA):
+            return None
+        from core.click_repeat import timing
+        return timing(getattr(data, 'click_repeat', None), field)
+
+    def _press_click_slot(self, slot, data, key):
+        rep = self._click_repeat_timing(data, slot)
+        if rep:
+            self._start_click_repeat(slot, key, *rep)
+        else:
+            self.on_action_triggered(data, key, 'p')
+
+    def _release_click_slot(self, slot, data, key):
+        if slot in self._click_repeats:
+            self._stop_click_repeat(slot)
+        else:
+            self.on_action_triggered(data, key, 'r')
+
+    def _start_click_repeat(self, slot, key, interval, press):
+        """主线程精确定时器 (同悬停重复): 字段里可以是手柄键 / 宏 / 应用, 必须走主线程的分发。"""
+        self._stop_click_repeat(slot)
+        timer = QTimer(self)
+        timer.setTimerType(Qt.TimerType.PreciseTimer)
+        timer.setInterval(interval)
+        state = {'timer': timer, 'key': key, 'down': False, 'token': 0, 'press': press}
+        self._click_repeats[slot] = state
+        timer.timeout.connect(lambda s=slot: self._click_repeat_tick(s))
+        self._active_key_count += 1
+        self._ac_start_time = None
+        self._click_repeat_tick(slot)                     # 按下立刻点第一下
+        timer.start()
+
+    def _click_repeat_tick(self, slot):
+        state = self._click_repeats.get(slot)
+        if state is None or state['down']:
+            return
+        self._smart_trigger(state['key'], 'p')
+        state['down'] = True
+        state['token'] += 1
+        token = state['token']
+        QTimer.singleShot(state['press'], Qt.TimerType.PreciseTimer,
+                          lambda s=slot, tok=token: self._click_repeat_up(s, tok))
+
+    def _click_repeat_up(self, slot, token):
+        state = self._click_repeats.get(slot)
+        if state is None or state['token'] != token or not state['down']:
+            return
+        self._smart_trigger(state['key'], 'r')
+        state['down'] = False
+
+    def _stop_click_repeat(self, slot):
+        state = self._click_repeats.pop(slot, None)
+        if state is None:
+            return
+        state['timer'].stop()
+        state['timer'].deleteLater()
+        state['token'] += 1
+        if state['down']:
+            self._smart_trigger(state['key'], 'r')
+        self._active_key_count = max(0, self._active_key_count - 1)
+
+    def _stop_click_repeats(self):
+        for slot in tuple(self._click_repeats):
+            self._stop_click_repeat(slot)
 
     def on_action_triggered(self, data, key_str, action):
         """按钮点击/滚轮 → 触发按键"""
@@ -1256,7 +1450,8 @@ class RunController(QObject):
             self._stop_voice()
             keyboard_hook.uninstall_hook()
             keyboard_hook.poll_events()
-            self._stop_gamepad_assist()
+            if self._gp_assist is not None:
+                self._dispatch_gp_edges(self._gp_assist.release())   # 接管继续, finish 时按新方案同步
             self._release_camera_assist()
             self._reset_pointer_actions()
             release_all_keys()
@@ -1273,12 +1468,12 @@ class RunController(QObject):
         """Apply destination input configuration without entering edit mode."""
         try:
             self._gp_enabled = self._profile_uses_gamepad()
-            if self._gp_enabled:
-                GamepadEngine.get()
-            else:
+            if not self._gp_enabled:
                 GamepadEngine.shutdown_singleton()
             self._start_key_remap()
-            self._start_gamepad_assist()
+            self._start_gamepad_assist()          # 同步常驻接管 (新方案不用就还原真手柄)
+            if self._gp_enabled:
+                GamepadEngine.get()
             self._start_camera_assist()
             self._start_voice(voice_config)
         finally:
@@ -1515,20 +1710,50 @@ class RunController(QObject):
         except Exception:
             return
 
-        # 找鼠标下最上层摇杆 (按 z 降序; 平局取后加的 = 索引大的)
-        cursor_stick = None
-        # 列表后加的 z 序更高 (实际 z 相同时 Qt 按添加顺序)
-        for s in reversed(sticks):
-            if not _is_alive(s):
-                continue
-            if s.is_cursor_in_circle(scene_pos):
-                cursor_stick = s
-                break
-
         active = self._active_gp_stick
         if active is not None and not _is_alive(active):
             active = None
             self._active_gp_stick = None
+
+        # ── 「按住按键」激活的摇杆 (激活方式和激活后输出什么是两回事, 见 GamepadStickData.activation) ──
+        # 在圆圈里按下激活键 (边沿) 才激活, 圆心固定、光标不拉回; 按住期间拖出圈也保持边缘方向; 松开就停。
+        from core.held_keys import all_held
+        hold_sticks = [s for s in sticks if _is_alive(s) and getattr(s.data, 'activation', 'hover') == 'hold']
+        held_now = {id(s): all_held(s.data.activation_keys) for s in hold_sticks}
+        prev_held, self._stick_hold_prev = self._stick_hold_prev, held_now
+        if active is not None and getattr(active.data, 'activation', 'hover') == 'hold':
+            if held_now.get(id(active)):
+                outside = not active.is_cursor_in_circle(scene_pos)
+                if outside and getattr(active.data, 'confine_cursor', True):
+                    scene_pos = self._confine_cursor_to_stick(active, scene_pos)   # 光标停在圆圈边上
+                self._update_stick_value(active, scene_pos, sticking=outside)
+                self._poll_stick_mouse_actions(active)
+            else:
+                self._release_active_stick()
+            gp = GamepadEngine.get() if self._gp_enabled else None
+            if gp is not None:
+                gp.flush()
+            return
+        for s in reversed(hold_sticks):
+            if held_now[id(s)] and not prev_held.get(id(s)) and s.is_cursor_in_circle(scene_pos):
+                if active is not None:
+                    self._release_active_stick()
+                self._activate_stick(s, warp=False)
+                self._update_stick_value(s, scene_pos, sticking=False)
+                gp = GamepadEngine.get() if self._gp_enabled else None
+                if gp is not None:
+                    gp.flush()
+                return
+
+        # 找鼠标下最上层「悬停进入」摇杆 (按 z 降序; 平局取后加的 = 索引大的)
+        cursor_stick = None
+        # 列表后加的 z 序更高 (实际 z 相同时 Qt 按添加顺序)
+        for s in reversed(sticks):
+            if not _is_alive(s) or getattr(s.data, 'activation', 'hover') == 'hold':
+                continue
+            if s.is_cursor_in_circle(scene_pos):
+                cursor_stick = s
+                break
 
         # ── 状态迁移 ──
         if cursor_stick is None and active is not None:
@@ -1556,15 +1781,17 @@ class RunController(QObject):
         if gp is not None:
             gp.flush()
 
-    def _activate_stick(self, stick):
-        """激活摇杆: SetCursorPos 到圆心 (屏幕坐标), 状态 → active, 引擎 (0,0)"""
-        try:
-            center_scene = stick.circle_center_scene()
-            view_pt = self._window.mapFromScene(center_scene)
-            screen_pt = self._window.mapToGlobal(view_pt)
-            self.cursor_input.set_position(screen_pt.x(), screen_pt.y())
-        except Exception as e:
-            logger.warning("SetCursorPos to stick center failed: %s", e)
+    def _activate_stick(self, stick, warp=True):
+        """激活摇杆: SetCursorPos 到圆心 (屏幕坐标), 状态 → active, 引擎 (0,0)。
+        warp=False (按住按键激活): 光标留在按下的位置, 方向按它相对圆心算。"""
+        if warp:
+            try:
+                center_scene = stick.circle_center_scene()
+                view_pt = self._window.mapFromScene(center_scene)
+                screen_pt = self._window.mapToGlobal(view_pt)
+                self.cursor_input.set_position(screen_pt.x(), screen_pt.y())
+            except Exception as e:
+                logger.warning("SetCursorPos to stick center failed: %s", e)
         self._active_gp_stick = stick
         self._stick_wasd_held = set()
         stick.set_stick_visual('active', 0.0, 0.0)
@@ -1574,18 +1801,42 @@ class RunController(QObject):
         if gp is not None:
             gp.set_stick(stick.data.stick_id, 0.0, 0.0)
 
+    def _confine_cursor_to_stick(self, stick, scene_pos):
+        """按住拖出圈: 把光标拉回圆圈边上 (同方向), 返回边上的 scene 坐标。松开按键就不再限制。"""
+        import math
+        from PyQt6.QtCore import QPointF
+        center = stick.circle_center_scene()
+        r = stick.circle_radius_scene()
+        dx, dy = scene_pos.x() - center.x(), scene_pos.y() - center.y()
+        dist = math.hypot(dx, dy)
+        if r <= 0 or dist <= r:
+            return scene_pos
+        edge = QPointF(center.x() + dx / dist * r, center.y() + dy / dist * r)
+        try:
+            screen_pt = self._window.mapToGlobal(self._window.mapFromScene(edge))
+            self.cursor_input.set_position(screen_pt.x(), screen_pt.y())
+        except Exception as e:
+            logger.warning("Confining the cursor to the stick failed: %s", e)
+        return edge
+
     def _release_active_stick(self):
         """释放 active 摇杆: 状态 → idle, 引擎 (0,0); 顺便释放本 stick 的鼠标动作 held 键"""
         stick = self._active_gp_stick
         if stick is None:
             return
         if _is_alive(stick):
-            # 释放鼠标动作 held 键 (lclick/rclick/mclick), 防卡键
+            # 释放鼠标动作 held 键 (lclick/rclick/mclick), 防卡键 (被激活键占用的字段从没按下, 跳过)
+            taken = set()
+            if getattr(stick.data, 'activation', 'hover') == 'hold':
+                from core.held_keys import mouse_fields
+                taken = mouse_fields(stick.data.activation_keys)
             for prev_attr, key_field in (
                 ('_prev_lmb', 'lclick'),
                 ('_prev_rmb', 'rclick'),
                 ('_prev_mmb', 'mclick'),
             ):
+                if key_field in taken:
+                    continue
                 if getattr(self, prev_attr):
                     key = getattr(stick.data, key_field, '')
                     if key:
@@ -1610,11 +1861,19 @@ class RunController(QObject):
         lmb = (user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
         rmb = (user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0
         mmb = (user32.GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0
+        # 按住按键激活: 用作激活键的鼠标键只管拖动, 不再触发对应的鼠标动作字段
+        taken = set()
+        if getattr(stick.data, 'activation', 'hover') == 'hold':
+            from core.held_keys import mouse_fields
+            taken = mouse_fields(stick.data.activation_keys)
         for new_state, prev_attr, key_field in (
             (lmb, '_prev_lmb', 'lclick'),
             (rmb, '_prev_rmb', 'rclick'),
             (mmb, '_prev_mmb', 'mclick'),
         ):
+            if key_field in taken:
+                setattr(self, prev_attr, new_state)
+                continue
             if new_state != getattr(self, prev_attr):
                 key = getattr(stick.data, key_field, '')
                 if key:
@@ -2368,23 +2627,36 @@ class RunController(QObject):
             return
 
         try:
-            from engine.voice_engine import VoiceEngine
             # 幂等: 先停掉可能仍在运行的旧引擎, 否则新引擎覆盖旧引用会留下
             # 孤儿线程 + 麦克风流 + 虚拟盘符 (反复重启语音会累积泄漏)
             self._stop_voice()
-            self._voice_engine = VoiceEngine(self)
+            v2 = voice_config.get('voice_mode') == 'v2'
+            if v2:
+                from engine.voice2_engine import Voice2Engine
+                self._voice_engine = Voice2Engine(self)
+            else:
+                from engine.voice_engine import VoiceEngine
+                self._voice_engine = VoiceEngine(self)
             epoch = self._profile_epoch
             self._voice_engine.command_recognized.connect(
                 lambda *args: self._on_voice_command(*args) if epoch == self._profile_epoch else None)
             self._voice_engine.error_occurred.connect(
                 lambda e: logger.warning(f"语音引擎错误: {e}"))
-            self._voice_engine.start(commands, language, mic_device=mic_device, chunk_size=chunk_size)
+            if v2:
+                self._voice_engine.start(commands, language, mic_device=mic_device,
+                                         ambient=voice_config.get('voice2_ambient', ''),
+                                         level=voice_config.get('voice2_level', 'normal'),
+                                         long_factor=voice_config.get('voice2_long_factor'),
+                                         lang=voice_config.get('voice2_lang', 'zh'))
+            else:
+                self._voice_engine.start(commands, language, mic_device=mic_device, chunk_size=chunk_size)
         except Exception as e:
             logger.warning(f"语音引擎启动失败: {e}")
             self._voice_engine = None
 
     def _stop_voice(self):
         """停止语音引擎"""
+        self._voice_release_held('all')          # 语音按下还没松开的键: 停止 / 切方案时一起松开
         if self._voice_engine:
             try:
                 self._voice_engine.stop()
@@ -2392,19 +2664,139 @@ class RunController(QObject):
                 logger.warning(f"语音引擎停止异常: {e}")
             self._voice_engine = None
 
+    def _voice_release_held(self, scope: str) -> list:
+        """取消操作: 结束语音的长音效果 (按住 / 连击) — 'last' 最近开始的那个, 'all' 全部 (只管语音这条线)。
+        'all' 也松开还在按住的点击 (停止 / 切方案 / 暂停语音)。"""
+        held = self.__dict__.get('_voice_held')     # (getattr would raise on a half-built QObject)
+        released = []
+        if held:
+            released = [held[-1]] if scope == 'last' else list(reversed(held))
+            for k in released:
+                self._voice_end(k)
+        if scope == 'all':
+            for k in list(self.__dict__.get('_voice_taps', {})):
+                self._voice_tap_release(k)
+        return released
+
+    # ── 语音按键效果: 点击按住时长 / 按住 / 连击 / 一段时间后停 ──
+    def _voice_timer(self, ms, fn, single=True):
+        t = QTimer(self)
+        t.setSingleShot(single)
+        t.setInterval(max(1, int(ms)))
+        t.timeout.connect(fn)
+        t.start()
+        return t
+
+    def _voice_click(self, keys, ms):
+        """click holding the key ms; a quick tap (<= 60 ms), recenter and macros keep the old click"""
+        if not ms or ms <= 60 or keys.startswith('recenter:'):
+            self._smart_trigger(keys, 'click')
+            return
+        old = self._voice_taps.get(keys)
+        if old is not None:                     # said again while still held: the hold starts over
+            old.start(int(ms))
+            return
+        self._smart_trigger(keys, 'p')
+        epoch = self._profile_epoch
+        self._voice_taps[keys] = self._voice_timer(
+            ms, lambda k=keys, e=epoch: self._voice_tap_release(k) if e == self._profile_epoch else None)
+
+    def _voice_tap_release(self, keys):
+        t = self._voice_taps.pop(keys, None)
+        if t is not None:
+            t.stop()
+            t.deleteLater()
+            self._smart_trigger(keys, 'r')
+
+    def _voice_start(self, keys, effect, interval, stop_s):
+        """a long effect on keys: 'press' (hold) or 'repeat' (连击 every interval ms); ends at _voice_end"""
+        self._voice_end(keys)
+        self._voice_tap_release(keys)
+        if keys.startswith('recenter:'):
+            self._smart_trigger(keys, 'click')
+            return
+        from core.click_repeat import clamp_press
+        epoch = self._profile_epoch
+        if effect == 'repeat':
+            interval = max(50, int(interval or 120))
+            press = clamp_press(interval, interval // 2)
+
+            def pulse(k=keys, e=epoch, ms=press):
+                if e != self._profile_epoch or k not in self._voice_repeats:
+                    return
+                self._smart_trigger(k, 'p')
+                QTimer.singleShot(ms, lambda: self._smart_trigger(k, 'r'))
+            self._voice_repeats[keys] = self._voice_timer(interval, pulse, single=False)
+            pulse()
+        else:
+            self._smart_trigger(keys, 'p')
+        self._voice_held.append(keys)
+        if stop_s:
+            self._voice_stops[keys] = self._voice_timer(
+                stop_s * 1000, lambda k=keys, e=epoch: self._voice_end(k) if e == self._profile_epoch else None)
+
+    def _voice_end(self, keys) -> bool:
+        """end the long effect of keys (release / stop the 连击); False if none was running"""
+        held = self.__dict__.get('_voice_held') or []
+        if keys not in held:
+            return False
+        held.remove(keys)
+        t = self._voice_stops.pop(keys, None)
+        if t is not None:
+            t.stop()
+            t.deleteLater()
+        r = self._voice_repeats.pop(keys, None)
+        if r is not None:
+            r.stop()
+            r.deleteLater()
+        try:
+            self._smart_trigger(keys, 'r')
+        except Exception as e:  # noqa: BLE001
+            logger.warning("语音松键失败 %s: %s", keys, e)
+        return True
+
+    @staticmethod
+    def _voice_parse(action: str):
+        """'repeat:120@2' -> ('repeat', 120, 2.0); 'click:300' -> ('click', 300, None); 'press' -> ('press', None, None)"""
+        name, at, stop = (action or '').partition('@')
+        name, _, arg = name.partition(':')
+        try:
+            num = int(arg) if arg else None
+        except ValueError:
+            num = None
+        try:
+            stop_s = float(stop) if at else None
+        except ValueError:
+            stop_s = None
+        return name, num, stop_s
+
     def _on_voice_command(self, phrase: str, keys: str, action: str, latency_ms: int = 0):
         """语音指令识别回调 → 触发按键 (支持宏)"""
-        if not self._active or self._profile_transition or not keys:
+        if (not self._active or self._profile_transition or not keys
+                or 'voice' in self.__dict__.get('_paused', ())):
             return
-        if action == 'click':
+        if keys.startswith('cancel:'):
+            from core.voice_library import cancel_scope
+            released = self._voice_release_held(cancel_scope(keys))
+            self.voice_command_triggered.emit(phrase, keys, action)
+            logger.info("语音取消操作: '%s' → %s, 松开 %s", phrase, keys, released or '(没有按下的键)')
+            return
+        name, num, stop_s = self._voice_parse(action)
+        if name == 'click':
             # 统一 click 语义: 键盘=按下+短延迟+释放, 手柄=press+flush+延迟release,
-            # 鼠标键=按下+延迟释放。直接 p 紧跟 r 会因无间隔被游戏/驱动丢弃。
-            self._smart_trigger(keys, 'click')
-        elif action == 'press':
-            self._smart_trigger(keys, 'p')
-        elif action == 'release':
-            self._smart_trigger(keys, 'r')
-        self.voice_command_triggered.emit(phrase, keys, action)
+            # 鼠标键=按下+延迟释放。直接 p 紧跟 r 会因无间隔被游戏/驱动丢弃。按住时长 > 60 ms 时由定时器松开。
+            self._voice_click(keys, num)
+        elif name == 'tap':                     # 自动 short: stops this key's long effect, else a click
+            if not self._voice_end(keys):
+                self._voice_click(keys, num)
+        elif name in ('press', 'repeat'):
+            self._voice_start(keys, name, num, stop_s)
+        elif name == 'stop':
+            self._voice_end(keys)
+        elif name == 'release':
+            if not self._voice_end(keys):
+                self._smart_trigger(keys, 'r')
+        self.voice_command_triggered.emit(phrase, keys, name)
         # 把前景窗口一起打到日志: 失焦时 SendInput 会把按键送到错的窗口,
         # 此时 exe 名不是预期的游戏 → 一眼能看出来
         from core.focus_debug import format_foreground

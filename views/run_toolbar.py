@@ -1,15 +1,16 @@
 """
 TEGG Touch 蛋挞 (PyQt6) - run_toolbar.py
-运行模式工具栏 — 两行:
-  第一行  方案名 ……… 语音控制 / 键盘辅助 / 手柄辅助 的当前状态 (右对齐, 只显示);
-  第二行  全部快捷键: 键盘辅助 光标 悬浮球 语音 回中 按键UI 软键盘 穿透 | 停止。
+运行模式工具栏 — 两行 + 最右侧收起按钮:
+  第一行  小 logo 方案名 ……… 语音控制 / 键盘辅助 / 手柄辅助 / 摄像头辅助 (名称 + 胶囊开关, 点击暂停 / 恢复);
+  第二行  快捷键: 光标 按键UI 软键盘 [完全穿透 | 按钮拦截] | 停止 (回中只留快捷键);
+  最右侧  「‹」收起: 整条工具栏变成蛋挞悬浮球 (以工具栏左上角为准), 点悬浮球再展开。
 """
 
 from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QFrame,
 )
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 
 from core.i18n import t, get_font
 from core.constants import PT_ON, PT_OFF
@@ -30,9 +31,10 @@ C_BLUE = "#1976D2"
 C_BLUE_H = "#2196F3"
 
 # 运行工具栏最小宽度与固定高度 (两行: 状态行 + 快捷键行)
-RUN_W = 1070
+RUN_W = 760
 RUN_H = 106
-RUN_PROFILE_W = 360
+RUN_PROFILE_W = 220
+ASSISTS = ('voice', 'keyboard', 'gamepad', 'camera')
 RUN_BOTTOM_MARGIN = 50
 
 C_ON = C_GREEN_H      # 状态圆点 + 文字: 启用 (按钮绿, 不用亮绿)
@@ -40,45 +42,117 @@ C_OFF = "#666666"
 C_OFF_TEXT = "#888888"  # 未启用文字: 灰
 
 
-class _RunStatus(QWidget):
-    """第一行右侧的一项状态: 名称 [模式] ● 启用/未启用。只显示, 不可点。"""
+def logo_pixmap(size: int) -> QPixmap:
+    """蛋挞 logo (assets/icon.ico, 多分辨率), 正方形; 找不到时返回空 pixmap。"""
+    import os
+    from core.constants import APP_DIR
+    path = os.path.join(APP_DIR, "assets", "icon.ico")
+    return QIcon(path).pixmap(size, size) if os.path.exists(path) else QPixmap()
+
+
+class _Capsule(QWidget):
+    """小胶囊开关 (只画, 点击由外层的 _AssistChip 处理)。"""
+    W, H = 30, 16
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(self.W, self.H)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.on, self.available = False, True
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.available:
+            track, knob = QColor('#333333'), QColor('#555555')
+        elif self.on:
+            track, knob = QColor(C_ON), QColor('#FFFFFF')
+        else:
+            track, knob = QColor('#4A4A4A'), QColor('#A0A0A0')
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(0, 0, self.W, self.H), self.H / 2, self.H / 2)
+        d = self.H - 4
+        x = self.W - d - 2 if (self.on and self.available) else 2
+        p.setBrush(knob)
+        p.drawEllipse(QRectF(x, 2, d, d))
+
+
+class _AssistChip(QFrame):
+    """第一行右侧的一项辅助: 名称 [模式] + 胶囊开关。默认无底色无边框; 可用时悬停出线框,
+    点击 = 本次运行暂停 / 恢复 (toolTip 由工具栏的提示浮窗显示)。本方案没设置时灰色、不可点。"""
+    clicked = pyqtSignal()
 
     def __init__(self, name, fn, parent=None):
         super().__init__(parent)
+        self.setObjectName("assistChip")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(5)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(6)
         self._name = QLabel(name)
         self._name.setFont(_make_font(fn, 13))
-        self._name.setStyleSheet("color: #9A9A9A; background: transparent;")
         lay.addWidget(self._name)
         self._mode = QLabel()
         self._mode.setFont(_make_font(fn, 13))
-        self._mode.setStyleSheet("color: #E0E0E0; background: transparent;")
         self._mode.hide()
         lay.addWidget(self._mode)
-        lay.addSpacing(2)
-        self._dot = QLabel("\u25CF")
-        self._dot.setFont(_make_font(fn, 16))
-        lay.addWidget(self._dot)
-        self._state = QLabel()
-        self._state.setFont(_make_font(fn, 13, bold=True))
-        lay.addWidget(self._state)
-        self.on = None
-        self.set_state(False)
+        self._capsule = _Capsule()
+        lay.addWidget(self._capsule)
+        for label in (self._name, self._mode):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.on, self.available, self._hover = False, False, False
+        self.set_state(False, False)
 
-    def set_state(self, on: bool, mode: str | None = None):
-        self.on = bool(on)
+    def set_state(self, on: bool, available: bool = True, mode: str | None = None, tip: str = ''):
+        self.on, self.available = bool(on) and bool(available), bool(available)
+        self._capsule.on, self._capsule.available = self.on, self.available
+        self._capsule.update()
         self._mode.setText(mode or "")
         self._mode.setVisible(bool(mode))
-        self._dot.setStyleSheet(f"color: {C_ON if on else C_OFF}; background: transparent;")
-        self._state.setText(ui_text("启用", "On") if on else ui_text("未启用", "Off"))
-        self._state.setStyleSheet(
-            f"color: {C_ON if on else C_OFF_TEXT}; background: transparent;")
+        self._name.setStyleSheet(f"color: {'#9A9A9A' if available else '#5A5A5A'}; background: transparent;")
+        self._mode.setStyleSheet(f"color: {'#E0E0E0' if available else '#5A5A5A'}; background: transparent;")
+        self.setCursor(Qt.CursorShape.PointingHandCursor if available else Qt.CursorShape.ArrowCursor)
+        self.setToolTip(tip)
+        self._restyle()
+
+    def _restyle(self):
+        border = '#777' if (self._hover and self.available) else 'transparent'
+        self.setStyleSheet(f"QFrame#assistChip {{ background: transparent; border: 1px solid {border}; "
+                           f"border-radius: 6px; }}")
+
+    def enterEvent(self, event):
+        self._hover = True
+        self._restyle()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self._restyle()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        event.accept()                      # 不让工具栏把它当拖动起点
+
+    def mouseReleaseEvent(self, event):
+        if (self.available and event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.clicked.emit()
+        event.accept()
 
     def text(self) -> str:
-        parts = [self._name.text(), self._mode.text() if self._mode.isVisible() else "", self._state.text()]
+        parts = [self._name.text(), self._mode.text() if self._mode.isVisible() else "",
+                 ui_text("启用", "On") if self.on else ui_text("停用", "Off")]
         return " ".join(p for p in parts if p)
+
+
+def _fill(button):
+    """运行工具栏第二行: 按钮可以被拉宽, 图标 + 文字保持居中"""
+    lay = button.layout()
+    if lay is not None:
+        lay.insertStretch(0, 1)
+        lay.addStretch(1)
+    return button
 
 
 class _StatusSep(QWidget):
@@ -100,9 +174,10 @@ class RunToolbar(QWidget):
     toggle_buttons_clicked = pyqtSignal()
     soft_keyboard_clicked = pyqtSignal()
     pt_clicked = pyqtSignal(str)
-    collapse_clicked = pyqtSignal()
+    collapse_clicked = pyqtSignal()       # 最右侧「‹」/ F4: 收起成悬浮球
     cursor_toggle_clicked = pyqtSignal()  # 切换自绘光标显隐
-    key_remap_clicked = pyqtSignal()      # 键盘辅助 [F2] 临时开关
+    key_remap_clicked = pyqtSignal()      # 键盘辅助胶囊 (同 F2): 本次运行暂停 / 恢复
+    assist_clicked = pyqtSignal(str)      # 'voice' | 'keyboard' | 'gamepad' | 'camera' 胶囊被点
     moved = pyqtSignal()  # 工具栏被拖拽移动时发出，用于同步软键盘位置
     position_changed = pyqtSignal(int, int)  # 拖拽结束后发出 (x, y)，用于持久化
 
@@ -187,24 +262,41 @@ class RunToolbar(QWidget):
         col.setSpacing(8)
         body.addLayout(col, 1)
 
-        # ── 第一行: 方案名 | ……… | 语音控制 · 键盘辅助 · 手柄辅助 (只显示状态) ──
+        # ── 第一行: 小 logo 方案名 | ……… | 四项辅助 (名称 + 胶囊开关) ──
         info = QHBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
-        info.setSpacing(14)
+        info.setSpacing(6)
+        logo = QLabel()
+        logo.setFixedSize(22, 22)
+        logo.setStyleSheet("background: transparent;")
+        pm = logo_pixmap(22)
+        if not pm.isNull():
+            logo.setPixmap(pm)
+        info.addWidget(logo)
+        info.addSpacing(2)
         self._profile_lbl = QLabel()
         self._profile_lbl.setFont(_make_font(fn, 14, bold=True))
         self._profile_lbl.setStyleSheet("color: #DDD; background: transparent;")
         self._profile_lbl.setFixedWidth(RUN_PROFILE_W)
         info.addWidget(self._profile_lbl)
         info.addStretch()
-        self._voice_status = _RunStatus(ui_text('语音控制', 'Voice Control'), fn)
-        self._kb_status = _RunStatus(ui_text('键盘辅助', 'Keyboard Assist'), fn)
-        self._gp_status = _RunStatus(ui_text('手柄辅助', 'Gamepad Assist'), fn)
-        self._cam_status = _RunStatus(ui_text('摄像头辅助', 'Camera Assist'), fn)
-        for i, status in enumerate((self._voice_status, self._kb_status, self._gp_status, self._cam_status)):
+        self._chips = {
+            'voice': _AssistChip(ui_text('语音控制', 'Voice Control'), fn),
+            'keyboard': _AssistChip(ui_text('键盘辅助', 'Keyboard Assist'), fn),
+            'gamepad': _AssistChip(ui_text('手柄辅助', 'Gamepad Assist'), fn),
+            'camera': _AssistChip(ui_text('摄像头辅助', 'Camera Assist'), fn),
+        }
+        self._chip_keys = {'voice': _K_VOICE, 'keyboard': _K_REMAP}
+        for i, key in enumerate(ASSISTS):
             if i:
                 info.addWidget(_StatusSep())
-            info.addWidget(status)
+            chip = self._chips[key]
+            self._install_tip(chip)
+            chip.clicked.connect(lambda k=key: self.assist_clicked.emit(k))
+            info.addWidget(chip)
+        # 旧名字 (只读状态) 仍指向同一个控件
+        self._voice_status, self._kb_status = self._chips['voice'], self._chips['keyboard']
+        self._gp_status, self._cam_status = self._chips['gamepad'], self._chips['camera']
         col.addLayout(info)
 
         line = QFrame()
@@ -217,19 +309,7 @@ class RunToolbar(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
         col.addLayout(row)
-        row.addStretch()
-
-        # 键盘辅助 [F2] (开: 绿 / 关: 灰)
-        self._kb_btn = _IconTextBtn(
-            "\uE8AB", "\u21C4",
-            ui_text(f'键盘辅助 [{_K_REMAP}]', f'Keyboard Assist [{_K_REMAP}]'),
-            C_GRAY, C_GRAY_H)
-        self._kb_btn.setToolTip(ui_text('运行中临时开关键盘辅助（单键 / 区域映射）；要正常打字时按一下放行原键',
-                                        'Turn Keyboard Assist (key / zone remap) on or off while running; '
-                                        'press it when you need to type normally'))
-        self._install_tip(self._kb_btn)
-        self._kb_btn.clicked.connect(self.key_remap_clicked.emit)
-        row.addWidget(self._kb_btn)
+        # 按钮撑满整行 (内容居中); 穿透分段按两格算
 
         # 光标 [F3] (眼睛图标; 隐藏时琥珀高亮+闭眼)
         self._cursor_btn = _IconTextBtn(
@@ -239,37 +319,7 @@ class RunToolbar(QWidget):
         self._cursor_btn.setToolTip(t("tooltip.cursor"))
         self._install_tip(self._cursor_btn)
         self._cursor_btn.clicked.connect(self.cursor_toggle_clicked.emit)
-        row.addWidget(self._cursor_btn)
-
-        # 悬浮球 [F4] (激活后变琥珀色)
-        self._collapse_btn = _IconTextBtn(
-            "\uE944", "\u2913",
-            t("run.collapse", key=_K_COLLAPSE),
-            C_GRAY, C_GRAY_H)
-        self._collapse_btn.setToolTip(t("tooltip.collapse"))
-        self._install_tip(self._collapse_btn)
-        self._collapse_btn.clicked.connect(self.collapse_clicked.emit)
-        row.addWidget(self._collapse_btn)
-
-        # 语音 [F5] (绿/灰 toggle, 默认灰色-关闭)
-        self._voice_btn = _IconTextBtn(
-            "\uE720", "\U0001F3A4",
-            t("run.voice", key=_K_VOICE),
-            C_GRAY, C_GRAY_H)
-        self._voice_btn.setToolTip(t("tooltip.voice_run"))
-        self._install_tip(self._voice_btn)
-        self._voice_btn.clicked.connect(self.voice_toggle_clicked.emit)
-        row.addWidget(self._voice_btn)
-
-        # 回中 [F6] (绿/灰 toggle, 统一文案)
-        self._ac_btn = _IconTextBtn(
-            "\uEA3A", "\u21BA",
-            t("run.auto_center", key=_K_AC),
-            C_GRAY, C_GRAY_H)
-        self._ac_btn.setToolTip(t("tooltip.auto_center"))
-        self._install_tip(self._ac_btn)
-        self._ac_btn.clicked.connect(self.auto_center_clicked.emit)
-        row.addWidget(self._ac_btn)
+        row.addWidget(_fill(self._cursor_btn), 1)
 
         # 按键UI [F7] (隐藏/显示全部虚拟按键)
         self._vis_btn = _IconTextBtn(
@@ -279,7 +329,7 @@ class RunToolbar(QWidget):
         self._vis_btn.setToolTip(t("tooltip.toggle_vis"))
         self._install_tip(self._vis_btn)
         self._vis_btn.clicked.connect(self.toggle_buttons_clicked.emit)
-        row.addWidget(self._vis_btn)
+        row.addWidget(_fill(self._vis_btn), 1)
 
         # 软键盘 [F8] (灰色)
         kb_btn = _IconTextBtn(
@@ -289,17 +339,30 @@ class RunToolbar(QWidget):
         kb_btn.setToolTip(t("tooltip.soft_keyboard"))
         self._install_tip(kb_btn)
         kb_btn.clicked.connect(self.soft_keyboard_clicked.emit)
-        row.addWidget(kb_btn)
+        row.addWidget(_fill(kb_btn), 1)
 
-        # 穿透模式 (2-state cycle)
-        self._pt_btn = _IconTextBtn(
-            "\uE739", "\u26A1",
-            t("run.pt_off", key=_K_PTOFF),
-            C_BLUE, C_BLUE_H, fg="#FFF")
-        self._pt_btn.setToolTip(t("tooltip.passthrough"))
-        self._install_tip(self._pt_btn)
-        self._pt_btn.clicked.connect(self._cycle_pt)
-        row.addWidget(self._pt_btn)
+        # 穿透: 深色凹槽分段按钮 [完全穿透 | 按钮拦截], 选中用灰色 (不用琥珀)
+        from PyQt6.QtWidgets import QPushButton
+        from views.ui_components import SegmentedControl
+        self._pt_btns = {}
+        for mode, (zh, en, key) in ((PT_ON, ('完全穿透', 'Pass Through', _K_PTON)),
+                                    (PT_OFF, ('按钮拦截', 'Buttons Block', _K_PTOFF))):
+            button = QPushButton(ui_text(f'{zh} [{key}]', f'{en} [{key}]'))
+            button.setFont(_make_font(fn, 14))
+            button.setMinimumHeight(32)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(ui_text('点击穿透到下层游戏 / 桌面', 'Clicks pass through to the game / desktop')
+                              if mode == PT_ON else
+                              ui_text('点到按钮由蛋挞处理，空白处穿透', 'Buttons catch clicks; empty areas pass through'))
+            self._install_tip(button)
+            button.clicked.connect(lambda _=False, m=mode: self._pick_pt(m))
+            self._pt_btns[mode] = button
+        self._pt_seg = SegmentedControl(self._pt_btns)
+        self._pt_seg.set_accent('#555555', '#FFFFFF')
+        widest = max(b.fontMetrics().horizontalAdvance(b.text()) for b in self._pt_btns.values())
+        self._pt_seg.setMinimumWidth((widest + 28) * 2 + 8)
+        row.addWidget(self._pt_seg, 2)
 
         # 分隔线
         row.addWidget(_VSep())
@@ -312,11 +375,32 @@ class RunToolbar(QWidget):
         stop_btn.setToolTip(t("tooltip.stop"))
         self._install_tip(stop_btn)
         stop_btn.clicked.connect(self.stop_clicked.emit)
-        row.addWidget(stop_btn)
+        row.addWidget(_fill(stop_btn), 1)
 
-        self.update_voice_state(False)
-        self.update_key_remap_state(False)
-        self.update_gamepad_assist_state(False)
+        # ── 最右侧: 收起成悬浮球 (贯穿两行) ──
+        from PyQt6.QtWidgets import QPushButton
+        from views.edit_toolbar import _ICON_FONT
+        self._collapse_btn = QPushButton("\uE76B" if _ICON_FONT else "\u2039")
+        if _ICON_FONT:
+            self._collapse_btn.setFont(_make_font(_ICON_FONT, 14))
+        else:
+            self._collapse_btn.setFont(_make_font(fn, 20, bold=True))
+        self._collapse_btn.setFixedWidth(30)
+        from PyQt6.QtWidgets import QSizePolicy
+        self._collapse_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self._collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._collapse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._collapse_btn.setStyleSheet(
+            f"QPushButton {{ background: {C_GRAY}; color: #CCC; border: none; border-radius: 6px; }} "
+            f"QPushButton:hover {{ background: {C_GRAY_H}; color: #FFF; }}")
+        self._collapse_btn.setToolTip(ui_text(f'收起为悬浮球 [{_K_COLLAPSE}]', f'Collapse to the bubble [{_K_COLLAPSE}]'))
+        self._install_tip(self._collapse_btn)
+        self._collapse_btn.clicked.connect(self.collapse_clicked.emit)
+        body.addWidget(self._collapse_btn)
+
+        for key in ASSISTS:
+            self.set_assist(key, False, False)
+        self.update_pt_mode(self._pt_mode)
 
     # ── 穿透循环 ──────────────────────────────────────────────
 
@@ -326,46 +410,31 @@ class RunToolbar(QWidget):
         new_mode = PT_CYCLE[(idx + 1) % len(PT_CYCLE)]
         self.pt_clicked.emit(new_mode)
 
+    def _pick_pt(self, mode):
+        """分段按钮: 点哪个就切到哪个 (已经是它就不动)"""
+        if mode != self._pt_mode:
+            self.pt_clicked.emit(mode)
+
     # ── 状态更新 (外部调用) ──────────────────────────────────
 
-    def update_voice_state(self, enabled: bool):
-        """语音开关状态变化 → 更新按钮颜色 + 第一行状态"""
-        self._voice_status.set_state(enabled)
-        if enabled:
-            self._voice_btn.set_colors(C_GREEN, C_GREEN_H)
-            self._voice_btn.set_icon_text("\uE720", "\U0001F3A4")
-        else:
-            self._voice_btn.set_colors(C_GRAY, C_GRAY_H)
-            self._voice_btn.set_icon_text("\uE720", "\U0001F3A4")
-
-    def update_key_remap_state(self, enabled: bool, mode: str | None = None):
-        """键盘辅助: 第一行显示模式 + 启用/未启用; F2 按钮开为绿色。
-        mode: 'single' 单键模式 / 'zone' 区域模式 / None 不显示模式。"""
-        if mode is not None:
-            self._kb_mode = mode
-        mode = getattr(self, '_kb_mode', None)
+    def set_assist(self, key: str, on: bool, available: bool, reason: str = '', mode: str | None = None):
+        """第一行一项辅助的胶囊: available=False 灰色不可点 (reason 作提示); 否则 on = 本次运行在输出。
+        mode: 键盘辅助的 'single' / 'zone' (显示在名称后)。"""
         mode_text = {'single': ui_text('单键模式', 'Single key'),
                      'zone': ui_text('区域模式', 'Zone')}.get(mode)
-        self._kb_status.set_state(enabled, mode_text)
-        self._kb_btn.set_colors(*((C_GREEN, C_GREEN_H) if enabled else (C_GRAY, C_GRAY_H)))
-
-    def update_gamepad_assist_state(self, enabled: bool):
-        """手柄辅助: 本次运行是否真正在工作 (方案启用 + 驱动就绪 + 启动成功)。"""
-        self._gp_status.set_state(enabled)
-
-    def update_camera_assist_state(self, enabled: bool):
-        """摄像头辅助: 本次运行是否真正在工作 (方案启用 + 组件已装 + 摄像头打开)。"""
-        self._cam_status.set_state(enabled)
+        if available:
+            hotkey = self._chip_keys.get(key)
+            tip = ui_text('点击切换启用或停用', 'Click to turn it on or off')
+            if hotkey:
+                tip += f' [{hotkey}]'
+            tip += '\n' + ui_text('只在这次运行里暂停，不改方案设置', 'Only pauses it for this run; the profile is unchanged')
+        else:
+            tip = reason
+        self._chips[key].set_state(on, available, mode_text, tip)
 
     def update_auto_center(self, enabled):
+        """自动回中 (F6): 工具栏上已没有按钮, 只记状态"""
         self._auto_center = enabled
-        # 仅切换颜色和icon，文案统一为 "回中 [F6]"
-        if enabled:
-            self._ac_btn.set_colors(C_GREEN, C_GREEN_H)
-            self._ac_btn.set_icon_text("\uE7C9", "\u2714")
-        else:
-            self._ac_btn.set_colors(C_GRAY, C_GRAY_H)
-            self._ac_btn.set_icon_text("\uEA3A", "\u21BA")
 
     def update_buttons_visibility(self, hidden):
         self._buttons_hidden = hidden
@@ -375,13 +444,6 @@ class RunToolbar(QWidget):
         else:
             self._vis_btn.set_icon_text("\uED1A", "\U0001F441")
 
-    def update_collapse_state(self, active: bool):
-        """悬浮球是否处于激活状态: 激活 → 琥珀色; 否则恢复灰色"""
-        if active:
-            self._collapse_btn.set_colors(C_AMBER_D, C_AMBER)
-        else:
-            self._collapse_btn.set_colors(C_GRAY, C_GRAY_H)
-
     def update_cursor_state(self, visible: bool):
         """自绘光标显隐: 仅切图标 (睁眼/闭眼), 颜色恒为灰 — 与 F7 一致"""
         if visible:
@@ -390,39 +452,9 @@ class RunToolbar(QWidget):
             self._cursor_btn.set_icon_text("", "\U0001F648")
 
     def update_pt_mode(self, mode):
+        """穿透模式变化 (按钮 / F9 / F10 / 其他地方) → 分段按钮选中对应一格"""
         self._pt_mode = mode
-        hotkeys = {}
-        try:
-            from core.config_manager import load_hotkeys
-            hotkeys = load_hotkeys()
-        except Exception:
-            pass
-
-        PT_MAP = {
-            PT_ON: {
-                "bg": C_GRAY, "bg_h": C_GRAY_H,
-                "icon": "\uE73E", "fallback": "\u2714",
-                "text": t("run.pt_on", key=hotkeys.get('pt_on', 'F9').upper()),
-                "fg": "#E0E0E0",
-            },
-            PT_OFF: {
-                "bg": C_BLUE, "bg_h": C_BLUE_H,
-                "icon": "\uE739", "fallback": "\u26A1",
-                "text": t("run.pt_off", key=hotkeys.get('pt_off', 'F10').upper()),
-                "fg": "#FFF",
-            },
-        }
-        m = PT_MAP.get(mode, PT_MAP[PT_OFF])
-        self._pt_btn.set_colors(m["bg"], m["bg_h"])
-        self._pt_btn.set_icon_text(m["icon"], m["fallback"])
-        self._pt_btn.set_label(m["text"])
-        # 更新文字颜色
-        if hasattr(self._pt_btn, '_text_lbl'):
-            self._pt_btn._text_lbl.setStyleSheet(
-                f"color: {m['fg']}; background: transparent;")
-        if hasattr(self._pt_btn, '_icon_lbl') and self._pt_btn._icon_lbl:
-            self._pt_btn._icon_lbl.setStyleSheet(
-                f"color: {m['fg']}; background: transparent;")
+        self._pt_seg.set_selected(mode if mode in self._pt_btns else PT_OFF)
 
     def set_profile_name(self, name):
         """显示方案名称（过长则截断为 ...，悬停可查看全文）。"""
@@ -520,11 +552,11 @@ class RunToolbar(QWidget):
 
 
 class CollapsedBubble(QWidget):
-    """悬浮球 — 显示"蛋挞"图标，可拖动。
-    左键单击 → 切换工具栏显示/隐藏；右键单击 → 切换按键显示/隐藏 (同 F7)。
+    """悬浮球 — 运行工具栏收起后的样子 (占工具栏左上角), 显示"蛋挞"图标，可拖动 (= 移动工具栏)。
+    左键单击 → 展开工具栏；右键单击 → 切换按键显示/隐藏 (同 F7)；中键 → 停止运行。
     """
 
-    toggle_toolbar_requested = pyqtSignal()
+    toggle_toolbar_requested = pyqtSignal()     # 左键: 展开工具栏
     toggle_buttons_requested = pyqtSignal()
     stop_requested = pyqtSignal()
     moved = pyqtSignal(int, int)         # 拖拽结束后发出 (x, y)
@@ -579,11 +611,7 @@ class CollapsedBubble(QWidget):
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl.setStyleSheet("background: transparent;")
         # 从 assets/icon.ico 加载 (内含多分辨率)，保持正方形并居中显示。
-        import os
-        from core.constants import APP_DIR
-        _ico_path = os.path.join(APP_DIR, "assets", "icon.ico")
-        icon_size = self.SIZE - 16
-        _pm = QIcon(_ico_path).pixmap(icon_size, icon_size) if os.path.exists(_ico_path) else QPixmap()
+        _pm = logo_pixmap(self.SIZE - 16)
         if not _pm.isNull():
             lbl.setPixmap(_pm)
         else:

@@ -23,9 +23,9 @@ import tempfile
 import time
 
 from PyQt6 import sip
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap
-from PyQt6.QtWidgets import (QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+from PyQt6.QtWidgets import (QCheckBox, QSizePolicy, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                              QPlainTextEdit, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout,
                              QWidget)
 
@@ -117,11 +117,12 @@ def _png_bytes(image: QImage) -> bytes:
 
 
 class _Spinner(QWidget):
-    """A small rotating amber arc; runs only while visible."""
+    """A small rotating arc (amber unless `color` is given); runs only while visible."""
 
-    def __init__(self, size=34, parent=None):
+    def __init__(self, size=34, parent=None, color=None):
         super().__init__(parent)
         self.setFixedSize(size, size)
+        self._color = color or AMBER_BG
         self._angle = 0
         self._timer = QTimer(self)
         self._timer.setInterval(16)
@@ -145,7 +146,7 @@ class _Spinner(QWidget):
         r = QRectF(3, 3, self.width() - 6, self.height() - 6)
         p.setPen(QPen(QColor('#444'), 3))
         p.drawEllipse(r)
-        pen = QPen(QColor(AMBER_BG), 3)
+        pen = QPen(QColor(self._color), 3)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         p.drawArc(r, -self._angle * 16, 100 * 16)
@@ -222,6 +223,28 @@ class _Composer(QPlainTextEdit):
         super().insertFromMimeData(source)
 
 
+class _ElideLabel(QLabel):
+    """One-line label that gives up width instead of taking it: shows '…' when the text does not fit."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._full = ''
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_full_text(self, text):
+        self._full = text or ''
+        self.setToolTip(self._full)
+        self._fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        super().setText(self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, max(0, self.width())))
+
+
 class _Attachments(QWidget):
     """Images waiting to be sent (chips with ×), 图片 / 截屏, the 「附带日志」 tick box, and on the
     right a fixed status text + the send button (so messages never shift the layout)."""
@@ -274,12 +297,11 @@ class _Attachments(QWidget):
             self.with_profile.setToolTip(ui_text('方案里的按钮名字可能有个人信息，默认不附带。', 'Button names may contain personal information; off by default.'))
             row.addSpacing(GAP)
             row.addWidget(self.with_profile)
-        row.addStretch(1)
-        self.status = QLabel('')
+        self.status = _ElideLabel()
         self.status.setFont(_make_font(fn, 13))
         self.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.status.setStyleSheet(f'color: {AMBER_BG}; background: transparent;')
-        row.addWidget(self.status)
+        row.addWidget(self.status, 1)
         self.send = None
         if send_text:
             self.send = _button(send_text, primary=True, height=34)
@@ -288,8 +310,7 @@ class _Attachments(QWidget):
         v.addLayout(row)
 
     def say(self, text, error=False):
-        self.status.setText(text)
-        self.status.setToolTip(text)
+        self.status.set_full_text(text)
         self.status.setStyleSheet(f'color: {"#F87171" if error else AMBER_BG}; background: transparent;')
 
     def add_image(self, name: str, data: bytes):
@@ -694,6 +715,9 @@ class FeedbackPage(QWidget):
         self._conv.setSpacing(GAP)
         self._conv.addStretch()
         self._conv_scroll.setWidget(self._conv_box)
+        self._bubbles = []
+        self._conv_viewport = self._conv_scroll.viewport()
+        self._conv_viewport.installEventFilter(self)
         self._conv_area = _Area(self._conv_scroll, fn)
         self._conv_area.retry.connect(lambda: self.open_thread(self._current) if self._current else None)
         v.addWidget(self._conv_area, 1)
@@ -864,7 +888,6 @@ class FeedbackPage(QWidget):
         bubble = QFrame()
         bubble.setObjectName('fbbubble')
         bubble.setStyleSheet(f'QFrame#fbbubble {{ background: {AMBER_BG if mine else DEV_BG}; border-radius: 10px; }}')
-        bubble.setMaximumWidth(560)
         b = QVBoxLayout(bubble)
         b.setContentsMargins(14, 10, 14, 12)
         b.setSpacing(6)
@@ -873,10 +896,12 @@ class FeedbackPage(QWidget):
         if message.get('body'):
             text = _label(message['body'], fn, 14, MINE_TEXT if mine else '#EEE')
             text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            # 按文字自然宽度撑开气泡 (换行标签默认会挤得很窄), 最宽 520
+            # 按文字自然宽度撑开气泡 (换行标签默认会挤得很窄), 但不超过对话区宽度的 72% (_fit_bubbles)
             natural = max(text.fontMetrics().horizontalAdvance(line) for line in message['body'].splitlines() or [''])
-            text.setMinimumWidth(min(natural + 6, 520))
+            text._natural = natural + 6
+            text.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
             b.addWidget(text)
+            bubble._text = text
         images = [a for a in message.get('attachments', []) if a.get('kind') == 'image']
         if images:
             grid = QHBoxLayout()
@@ -898,12 +923,39 @@ class FeedbackPage(QWidget):
         holder = QWidget()
         holder.setStyleSheet('background: transparent;')
         holder.setLayout(row)
+        self._bubbles.append(bubble)
+        self._fit_bubble(bubble)
         return holder
+
+    def _bubble_cap(self):
+        width = self._conv_scroll.viewport().width() - 10 if hasattr(self, '_conv_scroll') else 600
+        return max(220, int(width * 0.72))
+
+    def _fit_bubble(self, bubble):
+        cap = self._bubble_cap()
+        bubble.setMaximumWidth(cap)
+        text = getattr(bubble, '_text', None)
+        if text is not None:
+            text.setMinimumWidth(min(text._natural, cap - 28))
+
+    def _fit_bubbles(self):
+        alive = []
+        for bubble in self._bubbles:
+            if not sip.isdeleted(bubble):
+                self._fit_bubble(bubble)
+                alive.append(bubble)
+        self._bubbles = alive
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, '_conv_viewport', None) and event.type() == QEvent.Type.Resize:
+            self._fit_bubbles()
+        return super().eventFilter(obj, event)
 
     def _show_conversation(self, view):
         self._shown = view.get('id')
         self._set_header(view)
         _clear(self._conv, keep=1)
+        self._bubbles = []
         for i, message in enumerate(view.get('messages', [])):
             self._conv.insertWidget(i, self._bubble(message))
         self._conv_area.show_content()

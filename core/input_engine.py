@@ -137,8 +137,34 @@ def get_scan_code(key_name: str) -> int:
 _SCAN_OVERRIDE = {
     "scroll lock": (0x46, False),   # 库返回 0xE046(=Break), 真值 0x46 非扩展
     "print screen": (0x37, True),   # 库返回 0x54(=SysRq), 真值 0xE037
-    # pause/break 是多扫描码序列 (0xE11D45), 单次 SendInput scancode 无法正确表达, 不支持
+    # 主键区和小键盘同名 / 同字符的键: 库按字符查表, 先返回哪个看运气
+    # (实测 '/' → 小键盘 /, '-' → 小键盘 -, 'num 1' → 主键盘 1, 'num .' 查不到)
+    "/": (0x35, False), "-": (0x0C, False),
+    "num 0": (0x52, False), "num 1": (0x4F, False), "num 2": (0x50, False),
+    "num 3": (0x51, False), "num 4": (0x4B, False), "num 5": (0x4C, False),
+    "num 6": (0x4D, False), "num 7": (0x47, False), "num 8": (0x48, False),
+    "num 9": (0x49, False), "num .": (0x53, False), "num *": (0x37, False),
+    "num -": (0x4A, False), "num +": (0x4E, False), "num /": (0x35, True),
+    "num enter": (0x1C, True), "num lock": (0x45, False),
+    # 左右修饰键写死, 不靠库: 'shift'/'ctrl'/'alt' 一律是左边
+    "shift": (0x2A, False), "left shift": (0x2A, False), "right shift": (0x36, False),
+    "ctrl": (0x1D, False), "left ctrl": (0x1D, False), "right ctrl": (0x1D, True),
+    "alt": (0x38, False), "left alt": (0x38, False), "right alt": (0x38, True),
+    # pause/break 是多扫描码序列 (0xE11D45), 单次 SendInput scancode 无法正确表达,
+    # 只能按虚拟键发 (见 tap_vk / _VK_ONLY)
 }
+
+# 只能按虚拟键发送的键 (扫描码发不出来)
+_VK_ONLY = {"pause": 0x13}
+
+
+def tap_vk(vk: int):
+    """按虚拟键点一下 (按下+释放), 带自注入标记。仅给 Pause 这类扫描码发不出的键用。"""
+    for flags in (0, KEYEVENTF_KEYUP):
+        ii_ = Input_I()
+        ii_.ki = KeyBdInput(vk, 0, flags, 0, INJECT_MAGIC)
+        x = Input(ctypes.c_ulong(1), ii_)
+        _SendInput(1, ctypes.pointer(x), ctypes.sizeof(x))
 
 
 def _resolve_scan(key_name: str):
@@ -233,6 +259,9 @@ def trigger(keys: str, action: str):
     if not key_list:
         return
     try:
+        if action == 'c' and len(key_list) == 1 and key_list[0].lower() in _VK_ONLY:
+            tap_vk(_VK_ONLY[key_list[0].lower()])
+            return
         if action == 'c':
             # 组合键 click: 必须「全部按下 → 延迟 → 逆序全部释放」, 否则像
             # ctrl+f4 会被逐键拆成 ctrl 单击 + f4 单击, 修饰键提前松开, 组合键不成立。

@@ -225,8 +225,10 @@ class _DialogPresentation(QObject):
                     margins = layout.contentsMargins()
                     if margins.right():
                         layout.setContentsMargins(margins.left(), margins.top(), 0, margins.bottom())
-                if widget.viewportMargins().right() != SCROLL_GAP:
-                    widget.setViewportMargins(0, 0, SCROLL_GAP, 0)
+                gap = widget.property('ui_scroll_gap')            # per-widget override (tight lists)
+                gap = SCROLL_GAP if gap is None else int(gap)
+                if widget.viewportMargins().right() != gap:
+                    widget.setViewportMargins(0, 0, gap, 0)
                 for bar in (widget.verticalScrollBar(), widget.horizontalScrollBar()):
                     if bar.styleSheet() != _SCROLL_STYLE:
                         bar.setStyleSheet(_SCROLL_STYLE)
@@ -406,7 +408,7 @@ def finish_dialog(dialog, size, actions=(), guidance=None, columns=False,
                 compact(child)
                 if not child.count() or all(child.itemAt(i).spacerItem() for i in range(child.count())):
                     layout.takeAt(index)
-            elif item.widget() and item.widget().layout():
+            elif item.widget() is not None and item.widget().layout():
                 compact(item.widget().layout())
     compact(root)
 
@@ -428,7 +430,7 @@ def finish_dialog(dialog, size, actions=(), guidance=None, columns=False,
     first = items.pop(0)
     if first.layout():
         header_layout.addLayout(first.layout(), 1)
-    elif first.widget():
+    elif first.widget() is not None:
         header_layout.addWidget(first.widget(), 1)
     close = next((b for b in header.findChildren(QPushButton)), None)
     if close:
@@ -452,7 +454,7 @@ def finish_dialog(dialog, size, actions=(), guidance=None, columns=False,
     for item in items:
         if item.layout():
             body_layout.addLayout(item.layout(), 1 if columns and item.layout() is expanding_layout else 0)
-        elif item.widget():
+        elif item.widget() is not None:      # empty QListWidget is falsy (__len__)
             body_layout.addWidget(item.widget(), 1 if isinstance(item.widget(), QScrollArea) else 0)
         else:
             body_layout.addItem(item)

@@ -217,6 +217,53 @@ class _ModeSwitch(QFrame):
             button.setStyleSheet(f'QPushButton {{ background: transparent; color: {color}; border: none; border-radius: 6px; }}')
 
 
+class _TwoWaySwitch(QFrame):
+    """Same look as the 键盘 / 手柄 switch, with any two labels (语音 | 语音V2（推荐）)."""
+
+    requested = pyqtSignal(str)
+
+    def __init__(self, options, parent=None):
+        super().__init__(parent)
+        self.setObjectName('two_way_switch')
+        font = _make_font(get_font(), 13)
+        from PyQt6.QtGui import QFontMetrics
+        fm = QFontMetrics(font)
+        self._widths = [max(68, fm.horizontalAdvance(label) + 28) for _, label in options]
+        self.setFixedSize(sum(self._widths) + 8, 40)
+        self.setStyleSheet(f'QFrame#two_way_switch {{ background: {RECESSED_BG}; border: none; border-radius: 8px; }}')
+        self._thumb = QFrame(self)
+        self._thumb.setStyleSheet(f'background: {C_AMBER}; border: none; border-radius: 6px;')
+        self._thumb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._animation = QPropertyAnimation(self._thumb, b'geometry', self)
+        self._animation.setDuration(160)
+        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.buttons, self._rects = {}, {}
+        x = 4
+        for (mode, label), w in zip(options, self._widths):
+            button = QPushButton(label, self)
+            button.setGeometry(x, 4, w, 32)
+            button.setFont(font)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _, picked=mode: self.requested.emit(picked))
+            self.buttons[mode] = button
+            self._rects[mode] = QRect(x, 4, w, 32)
+            x += w
+        self._thumb.setGeometry(next(iter(self._rects.values())))
+
+    def set_mode(self, mode):
+        target = self._rects.get(mode) or next(iter(self._rects.values()))
+        self._animation.stop()
+        if self.isVisible() and self._thumb.geometry() != target:
+            self._animation.setStartValue(self._thumb.geometry())
+            self._animation.setEndValue(target)
+            self._animation.start()
+        else:
+            self._thumb.setGeometry(target)
+        for key, button in self.buttons.items():
+            color = AMBER_TEXT if key == mode else '#AAAAAA'
+            button.setStyleSheet(f'QPushButton {{ background: transparent; color: {color}; border: none; border-radius: 6px; }}')
+
+
 class _CheckIndicator(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -327,7 +374,7 @@ class _InputTabs(QWidget):
         self._control.set_selected(key)
 
 
-INPUT_TABS = ('mouse', 'keyboard', 'gamepad', 'camera')
+INPUT_TABS = ('mouse', 'voice', 'keyboard', 'gamepad', 'camera')    # 顺序 = 下面页面的顺序
 
 
 class _FeedbackBtn(QPushButton):
@@ -385,7 +432,13 @@ class EditToolbar(QWidget):
     add_button_clicked = pyqtSignal()
     add_profile_switch_clicked = pyqtSignal()
     add_center_band_clicked = pyqtSignal()
-    voice_clicked = pyqtSignal()
+    voice_clicked = pyqtSignal()             # 「语音」: 语音映射 (旧版编辑器)
+    voice_mode_change_requested = pyqtSignal(str)   # 'v1' 语音 | 'v2' 语音V2（推荐）
+    voice_test_clicked = pyqtSignal(str)     # 测试弹窗 (各版本各自一个): 'v1' | 'v2'
+    voice2_mapping_clicked = pyqtSignal()    # 语音V2: 语音映射 (本方案)
+    voice2_library_clicked = pyqtSignal()    # 语音V2: 语音库 (全局)
+    voice2_download_clicked = pyqtSignal()   # 语音V2: 模型包未安装 → 下载
+    voice_mic_changed = pyqtSignal(object)   # 语音页右侧选麦克风: 设备名 | None (系统默认)
     keyboard_clicked = pyqtSignal()
     key_remap_clicked = pyqtSignal()
     my_keyboard_clicked = pyqtSignal()       # 键盘辅助输入 → 我的键盘 (物理键盘总览)
@@ -429,6 +482,8 @@ class EditToolbar(QWidget):
         self._drag_pos = None
         self._sim_mode = 'keyboard'  # 'keyboard' | 'gamepad'
         self._tip = ToolbarTipWidget()
+        self._status_tip = ''            # 常驻状态提示 (如「已选中…」); 悬停按钮时临时让位给按钮说明
+        self._hovering_tip = False
         self._init_ui()
         self._position_toolbar()
 
@@ -523,11 +578,13 @@ class EditToolbar(QWidget):
         # 下半区: 第一行输入形态标签; 第二行 [灰色分割线 | 当前标签内容 | 分割线 | 版本号 + 启动]
         lower = QVBoxLayout()
         lower.setSpacing(10)
+        # 五个标签等宽 (按最长的「摄像头辅助」, 见 _InputTabs); 2026-12-04 鼠标和语音拆开
         self._input_tabs = _InputTabs([
-            ('mouse', '\uE962', ui_text('鼠标+语音', 'Mouse + Voice')),
-            ('keyboard', '\uE765', ui_text('键盘辅助输入', 'Keyboard Assist')),
-            ('gamepad', '\uE7FC', ui_text('手柄辅助输入', 'Gamepad Assist')),
-            ('camera', '\uE722', ui_text('摄像头辅助', 'Camera Assist')),
+            ('mouse', '\uE962', ui_text('鼠标辅助', 'Mouse')),
+            ('voice', '\uE720', ui_text('语音辅助', 'Voice')),
+            ('keyboard', '\uE765', ui_text('键盘辅助', 'Keyboard')),
+            ('gamepad', '\uE7FC', ui_text('手柄辅助', 'Gamepad')),
+            ('camera', '\uE722', ui_text('摄像头辅助', 'Camera')),
         ], prefix=ui_text('你的硬件是', 'Your hardware'))
         self._input_tabs.changed.connect(self._on_input_tab_picked)
         # 同一行最右边: 灰色「问题反馈」(有新回复时带圆圈数字)
@@ -621,15 +678,6 @@ class EditToolbar(QWidget):
         self._wheel_gp_on = False
         groups.addWidget(self._mode_group)
         groups.addWidget(_VSep())
-        voice_widget, voice = group(ui_text("语音控制", "Voice control"), self._component_width)
-        voice_button = _IconTextBtn("\uE720", "♪", t("toolbar.voice"), C_GRAY, C_GRAY_H, width=self._component_width)
-        self._voice_btn = voice_button
-        voice_button.clicked.connect(self.voice_clicked.emit)
-        voice_button.setToolTip(ui_text("设置语音指令、识别设备，并测试当前指令", "Edit voice commands, recognition settings and test commands."))
-        self._install_tip(voice_button)
-        voice.addWidget(voice_button)
-        groups.addWidget(voice_widget)
-        groups.addWidget(_VSep())
         keys_widget, keys = group(t("toolbar.keyboard"), self._component_width)
         self._keyboard_btn = _IconTextBtn("\uE765", "⌨", ui_text("打开", "Show"), C_GRAY, C_GRAY_H, width=self._component_width)
         self._keyboard_btn.clicked.connect(self.keyboard_clicked.emit)
@@ -642,6 +690,70 @@ class EditToolbar(QWidget):
         switch_row.addWidget(self._switch_btn)
         groups.addWidget(switch_widget)
         groups.addStretch()
+
+        # 语音辅助: 「语音 | 语音V2（推荐）」切换 (同鼠标页「键盘 / 手柄」), 右侧按钮随版本变化
+        voice_page = new_page()
+        self._voice_group, voice = group(ui_text("说出口令触发按键", "Say a phrase to trigger keys"))
+        self._voice_status_lbl = self._voice_group.layout().itemAt(0).widget()
+        self._voice_mode = 'v1'
+        self._voice2_state = 'missing'
+        self._voice_switch = _TwoWaySwitch((('v1', ui_text('语音', 'Voice')),
+                                            ('v2', ui_text('语音V2（推荐）', 'Voice V2 (recommended)'))))
+        self._voice_switch.requested.connect(self.voice_mode_change_requested.emit)
+        voice.addWidget(self._voice_switch)
+        self._voice_stack = QStackedWidget()
+        self._voice_stack.setFixedHeight(40)
+        voice.addWidget(self._voice_stack, 1)
+
+        def voice_btn(icon, fb, text, tip, slot):
+            b = _IconTextBtn(icon, fb, text, C_GRAY, C_GRAY_H, width=self._component_width)
+            b.setFixedWidth(max(self._component_width, b.sizeHint().width() + 8))
+            b.clicked.connect(slot)
+            b.setToolTip(tip)
+            self._install_tip(b)
+            return b
+
+        def voice_row(buttons):
+            page = QWidget()
+            row = QHBoxLayout(page)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            for b in buttons:
+                row.addWidget(b)
+            row.addStretch()
+            self._voice_stack.addWidget(page)
+
+        self._voice_btn = voice_btn("\uE8FD", "\u2261", ui_text('语音映射', 'Voice Mapping'),
+                                    ui_text('设置语音口令和对应的按键', 'Edit voice phrases and their keys'),
+                                    self.voice_clicked.emit)
+        self._voice_test_btn = voice_btn("\uE9D9", "\u25B6", ui_text('测试', 'Test'),
+                                         ui_text('识别语言、延迟等设置，并测试当前口令', 'Recognition settings and a live test of your phrases'),
+                                         lambda: self.voice_test_clicked.emit('v1'))
+        voice_row([self._voice_btn, self._voice_test_btn])
+        self._voice2_map_btn = voice_btn("\uE8FD", "\u2261", ui_text('语音映射', 'Voice Mapping'),
+                                         ui_text('本方案里每句口令对应的按键', 'Which key each phrase triggers in this profile'),
+                                         self.voice2_mapping_clicked.emit)
+        self._voice2_lib_btn = voice_btn("\uE8F1", "\u266B", ui_text('语音库', 'Voice Library'),
+                                         ui_text('所有方案共用的口令和你的录音', 'Phrases and your recordings, shared by every profile'),
+                                         self.voice2_library_clicked.emit)
+        self._voice2_test_btn = voice_btn("\uE9D9", "\u25B6", ui_text('测试', 'Test'),
+                                          ui_text('试说口令，调整灵敏度，标记认对 / 认错', 'Try phrases, adjust sensitivity, mark right / wrong'),
+                                          lambda: self.voice_test_clicked.emit('v2'))
+        voice_row([self._voice2_map_btn, self._voice2_lib_btn, self._voice2_test_btn])
+        self._voice2_dl_btn = voice_btn("\uE896", "\u2193", ui_text('下载模型包', 'Download Model Pack'),
+                                        ui_text('语音V2 需要先下载模型包（约 80 MB）', 'Voice V2 needs its model pack (about 80 MB)'),
+                                        self.voice2_download_clicked.emit)
+        voice_row([self._voice2_dl_btn])
+        # 左组宽度 = 最宽的一页 (QStackedWidget 按最宽页算 = 语音V2 三个按钮), 各模式相同;
+        # 竖线 + 麦克风撑满剩下的宽度 → 切「语音 / 语音V2」时竖线和麦克风一像素不动, V2 页刚好撑满
+        voice_page.addWidget(self._voice_group, 0)
+        self._voice_mic_sep = _VSep()
+        voice_page.addWidget(self._voice_mic_sep)
+        from views.voice2_widgets import MicPanel
+        self._mic_panel = MicPanel(fn)
+        self._mic_panel.device_changed.connect(self.voice_mic_changed.emit)
+        voice_page.addWidget(self._mic_panel, 1, Qt.AlignmentFlag.AlignTop)
+        self._refresh_voice_visual()
 
         # 键盘辅助输入: 目前只有键盘映射 (功能不变, 从软键盘旁边挪过来)
         keyboard_page = new_page()
@@ -863,6 +975,36 @@ class EditToolbar(QWidget):
         self._input_tabs.set_current(tab)
         self._input_stack.setCurrentIndex(INPUT_TABS.index(tab))
 
+    def set_voice_mode(self, mode: str):
+        """当前方案用「语音」(v1) 还是「语音V2」(v2) (不发信号)。"""
+        self._voice_mode = 'v2' if mode == 'v2' else 'v1'
+        self._refresh_voice_visual()
+
+    def set_voice_mic(self, name):
+        """语音页麦克风当前选择 (None = 系统默认; 不发信号)。"""
+        self._mic_panel.set_current(name)
+
+    def set_voice2_state(self, state: str):
+        """语音V2 模型包: missing / incompatible (显示下载) | ready。"""
+        self._voice2_state = state if state in ('missing', 'incompatible', 'ready') else 'missing'
+        self._refresh_voice_visual()
+
+    def _refresh_voice_visual(self):
+        from views.ui_components import ui_text
+        self._voice_switch.set_mode(self._voice_mode)
+        if self._voice_mode == 'v1':
+            self._voice_stack.setCurrentIndex(0)
+            text = ui_text('说出口令触发按键 · 输入文字即可识别', 'Say a phrase to trigger keys · type the phrase')
+        elif self._voice2_state == 'ready':
+            self._voice_stack.setCurrentIndex(1)
+            text = ui_text('说出口令触发按键 · 用你自己的声音识别，口音、方言也能认',
+                           'Say a phrase to trigger keys · uses your own voice, any accent works')
+        else:
+            self._voice_stack.setCurrentIndex(2)
+            text = ui_text('说出口令触发按键 · 语音V2 需要先下载模型包',
+                           'Say a phrase to trigger keys · Voice V2 needs its model pack')
+        self._voice_status_lbl.setText(text)
+
     def _refresh_mode_visual(self):
         self._mode_switch.set_mode(self._sim_mode)
         self._mode_stack.setCurrentIndex(1 if self._sim_mode == 'gamepad' else 0)
@@ -1067,10 +1209,37 @@ class EditToolbar(QWidget):
         if event.type() == QEvent.Type.Enter:
             tip_text = obj.toolTip()
             if tip_text:
+                self._hovering_tip = True
                 self._tip.show_tip(tip_text, self)
         elif event.type() == QEvent.Type.Leave:
-            self._tip.hide_tip()
+            self._hovering_tip = False
+            self._show_status_tip()
         return super().eventFilter(obj, event)
+
+    # ── 常驻状态提示 (编辑区选中状态等), 和按钮悬停说明共用工具栏上方的位置 ──
+    def set_status_tip(self, text: str):
+        self._status_tip = text or ''
+        if not self._hovering_tip:
+            self._show_status_tip()
+
+    def status_tip(self) -> str:
+        return self._status_tip
+
+    def _show_status_tip(self):
+        if self._status_tip and self.isVisible():
+            self._tip.show_tip(self._status_tip, self)
+        else:
+            self._tip.hide_tip()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._hovering_tip:
+            self._show_status_tip()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self._status_tip and not self._hovering_tip and self._tip.isVisible():
+            self._tip.show_tip(self._status_tip, self)       # 拖动工具栏时提示跟着走
 
     def hideEvent(self, event):
         self._tip.hide_tip()

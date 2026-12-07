@@ -8,13 +8,23 @@ import urllib.request
 from urllib.parse import urlsplit
 import zipfile
 
+# Trusted prefix for every download (app packages and add-ons).
 OSS_BASE = "https://sea-of-time.oss-cn-shanghai.aliyuncs.com/teggtouch/"
-LATEST_URL = OSS_BASE + "latest.json"
+# Edition. The internal Project Touch branch changes only these two lines, so it reads its own
+# update channel and can never accept a public package (or the other way round).
+PRODUCT = "TEGGTouch"            # internal: "ProjectTouch"
+RELEASE_BASE = OSS_BASE          # internal: OSS_BASE + "project-touch/"
+EXE_NAME = PRODUCT + ".exe"
+LATEST_URL = RELEASE_BASE + "latest.json"
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_PACKAGE_BYTES = 2 * 1024**3 - 1
 _CORE = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 _STABLE_VERSION = re.compile(_CORE)
 _LOCAL_VERSION = re.compile(_CORE + r"(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+
+
+def package_name(version: str) -> str:
+    return f"{PRODUCT}_v{version}.zip"
 
 
 @dataclass(frozen=True)
@@ -29,7 +39,7 @@ class ReleaseInfo:
     def validate(self):
         if not isinstance(self.version, str) or not _STABLE_VERSION.fullmatch(self.version):
             raise ValueError("更新清单必须指向正式版本")
-        if self.url != OSS_BASE + f"TEGGTouch_v{self.version}.zip":
+        if self.url != RELEASE_BASE + package_name(self.version):
             raise ValueError("更新包地址不是受信任的官方版本直链")
         if type(self.size) is not int or not 0 < self.size <= MAX_PACKAGE_BYTES:
             raise ValueError("更新包大小无效")
@@ -44,7 +54,7 @@ class ReleaseInfo:
 
 
 def parse_manifest(data) -> ReleaseInfo:
-    if not isinstance(data, dict) or data.get("product") != "TEGGTouch":
+    if not isinstance(data, dict) or data.get("product") != PRODUCT:
         raise ValueError("不是蛋挞更新清单")
     if type(data.get("schema")) is not int or data["schema"] != 1 or data.get("channel") != "stable":
         raise ValueError("不支持的更新清单格式或发布渠道")
@@ -54,7 +64,7 @@ def parse_manifest(data) -> ReleaseInfo:
     release = ReleaseInfo(data.get("version"), host.get("url"), host.get("size"),
                           host.get("sha256"), data.get("notes", ""), data.get("released"))
     release.validate()
-    if host.get("name") != f"TEGGTouch_v{release.version}.zip":
+    if host.get("name") != package_name(release.version):
         raise ValueError("更新包文件名和版本不一致")
     return release
 
@@ -107,10 +117,10 @@ def validate_archive(path):
             expanded += item.file_size
             if expanded > 8 * 1024**3 or item.flag_bits & 1:
                 raise ValueError("更新包过大或包含加密文件")
-            if not item.is_dir() and parts[-1] == "TEGGTouch.exe" and len(parts) <= 2:
+            if not item.is_dir() and parts[-1] == EXE_NAME and len(parts) <= 2:
                 roots.append(parts[:-1])
         if len(roots) != 1:
-            raise ValueError("更新包必须包含唯一的 TEGGTouch.exe")
+            raise ValueError(f"更新包必须包含唯一的 {EXE_NAME}")
         root = roots[0]
         if root and any(item.filename.replace("\\", "/").split("/")[0] != root[0] for item in entries):
             raise ValueError("更新包目录结构不一致")

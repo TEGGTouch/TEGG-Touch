@@ -221,7 +221,8 @@ class HidHideTests(unittest.TestCase):
         self.session = os.path.join(self.directory.name, 'settings', 'hidhide_session.json')
         self.patches = [patch('core.hidhide._session_file', return_value=self.session),
                         patch('core.hidhide.status', return_value='ok'),
-                        patch('core.hidhide.cli_path', return_value='HidHideCLI.exe')]
+                        patch('core.hidhide.cli_path', return_value='HidHideCLI.exe'),
+                        patch('core.hidhide._ensure_watchdog')]
         for p in self.patches:
             p.start()
 
@@ -256,6 +257,48 @@ class HidHideTests(unittest.TestCase):
             self.assertFalse(hidhide.recover_if_needed())
         self.assertTrue(fake.cloak)
         self.assertEqual((fake.hidden, fake.apps), ([], []))
+
+    def test_watchdog_restores_after_a_crash_but_not_after_a_clean_exit(self):
+        from core import hidhide_watchdog
+        fake = FakeHidHide(cloak=False)
+        with patch('core.hidhide.run_cli', fake), \
+                patch('core.hidhide_watchdog.wait_for_exit'), patch('core.hidhide_watchdog.time.sleep'), \
+                patch('core.hidhide.os.getpid', return_value=4242):
+            hidhide.begin_session([r'C:\Apps\TEGGTouch.exe'], [r'HID\PAD1'])
+            hidhide_watchdog.run(9999)                    # some other process: not ours to undo
+            self.assertTrue(fake.cloak)
+            hidhide_watchdog.run(4242)                    # TEGG died while hiding
+            self.assertFalse(fake.cloak)
+            self.assertEqual((fake.hidden, fake.apps), ([], []))
+            self.assertFalse(hidhide.session_active())
+            hidhide_watchdog.run(4242)                    # clean exit: record already gone, nothing to do
+        self.assertFalse(fake.cloak)
+
+    def test_watchdog_command_line(self):
+        from core import hidhide_watchdog
+        with patch('core.hidhide_watchdog.run', return_value=0) as run:
+            self.assertEqual(hidhide_watchdog.main(['main.py', '--hidhide-watchdog', '123']), 0)
+            run.assert_called_once_with(123)
+        self.assertEqual(hidhide_watchdog.main(['main.py', '--hidhide-watchdog']), 2)
+
+    def test_absent_controllers_can_be_listed_and_newcomers_join_the_session(self):
+        output = json.dumps([{'friendlyName': 'pads', 'devices': [
+            {'deviceInstancePath': 'HID' + chr(92) + 'XBOX', 'present': False,
+             'baseContainerDeviceInstancePath': 'BTHLE' + chr(92) + 'X'},
+            {'deviceInstancePath': 'HID' + chr(92) + 'DS', 'present': True,
+             'baseContainerDeviceInstancePath': 'USB' + chr(92) + 'Y'}]}])
+        with patch('core.hidhide.is_virtual', return_value=False):
+            self.assertEqual([d['deviceInstancePath'] for d in hidhide.gaming_devices(output)], ['HID' + chr(92) + 'DS'])
+            self.assertEqual(len(hidhide.gaming_devices(output, include_absent=True)), 2)
+        fake = FakeHidHide(cloak=False)
+        pad1, pad2 = 'HID' + chr(92) + 'PAD1', 'HID' + chr(92) + 'PAD2'
+        with patch('core.hidhide.run_cli', fake):
+            self.assertEqual(hidhide.hide_more([pad2]), 0)          # no session: nothing to extend
+            hidhide.begin_session(['C:' + chr(92) + 'a.exe'], [pad1])
+            self.assertEqual(hidhide.hide_more([pad1, pad2]), 1)    # PAD1 already hidden
+            self.assertEqual(fake.hidden, [pad1, pad2])
+            hidhide.end_session()
+        self.assertEqual(fake.hidden, [])                           # both undone
 
     def test_failed_cloak_rolls_back(self):
         fake = FakeHidHide()
@@ -350,7 +393,7 @@ class FakeEngine:
     def __init__(self):
         self.pressed, self.sticks, self.triggers, self.flushes = set(), {}, {}, 0
 
-    def probe_virtual_key(self):
+    def probe_virtual_key(self, timeout=2.0):
         return 'virtual'
 
     def press_button(self, label, source='mouse'):
@@ -442,11 +485,91 @@ class RuntimeTests(unittest.TestCase):
     def test_runtime_refuses_to_start_without_finding_its_own_virtual_pad(self):
         engine = FakeEngine()
         engine.probe_virtual_key = lambda: None
-        with patch('core.hidhide.begin_session') as begin:
-            ok, message = GamepadAssistRuntime({'enabled': True}, engine).start()
+        with patch('core.hidhide.gaming_devices', return_value=[{'deviceInstancePath': r'HID\P'}]), \
+                patch('core.hidhide.begin_session', return_value=(True, '')), \
+                patch('core.hidhide.end_session') as end:
+            runtime = GamepadAssistRuntime({'enabled': True}, engine)
+            ok, message = runtime.start()
         self.assertFalse(ok)
         self.assertIn('virtual pad', message)
-        begin.assert_not_called()          # never hides controllers it cannot safely read
+        end.assert_called_once()           # never leaves controllers hidden that it cannot safely read
+        self.assertFalse(runtime.hidden)
+
+    def test_runtime_hides_real_pads_before_plugging_the_virtual_one(self):
+        order = []
+        engine = FakeEngine()
+
+        def plug():
+            order.append('plug virtual')
+            return engine
+        with patch('core.hidhide.gaming_devices', return_value=[{'deviceInstancePath': r'HID\P'}]), \
+                patch('core.hidhide.begin_session', side_effect=lambda *a: order.append('hide') or (True, '')), \
+                patch('core.hidhide.end_session'):
+            runtime = GamepadAssistRuntime({'enabled': True}, plug)
+            self.assertTrue(runtime.start()[0])
+        self.assertEqual(order, ['hide', 'plug virtual'])
+        self.assertIs(runtime.engine, engine)
+
+    def test_runtime_replugs_the_virtual_pad_when_a_hidden_pad_comes_back(self):
+        engine = FakeEngine()
+        engine.replugs = 0
+
+        def replug():
+            engine.replugs += 1
+            return True
+        engine.replug = replug
+        reader = FakeReader({'virtual': pad(), 'xbox#1': pad()})
+        with patch('core.pads.reader', return_value=reader), \
+                patch('core.hidhide.gaming_devices', return_value=[{'deviceInstancePath': r'HID\P'}]), \
+                patch('core.hidhide.begin_session', return_value=(True, '')), \
+                patch('core.hidhide.end_session'), \
+                patch('core.hidhide.hide_more', return_value=1) as hide_more:
+            runtime = GamepadAssistRuntime({'enabled': True}, engine)
+            self.assertTrue(runtime.start()[0])
+            runtime.read_states()
+            runtime.read_states()
+            self.assertEqual(engine.replugs, 0)          # nothing changed
+            del reader.states['xbox#1']                   # Bluetooth pad switched off ...
+            runtime.read_states()
+            self.assertEqual(engine.replugs, 0)
+            reader.states['xbox#1'] = pad()               # ... and on again
+            runtime.read_states()
+            self.assertEqual((engine.replugs, runtime.virtual_replugs), (1, 1))
+            hide_more.assert_called_once()               # a newcomer is hidden before the re-plug
+            runtime.read_states()
+            self.assertEqual(engine.replugs, 1)          # once per return, not every frame
+            runtime.stop()
+
+    def test_runtime_does_not_replug_when_not_hiding(self):
+        engine = FakeEngine()
+        engine.replug = lambda: self.fail('must not re-plug without hiding')
+        reader = FakeReader({'virtual': pad()})
+        with patch('core.pads.reader', return_value=reader):
+            runtime = GamepadAssistRuntime({'enabled': True}, engine, hide=False)
+            self.assertTrue(runtime.start()[0])
+            runtime.read_states()
+            reader.states['new#1'] = pad()
+            runtime.read_states()
+
+    def test_reading_pauses_while_own_virtual_pad_is_unknown(self):
+        engine = FakeEngine()
+        engine.replug = lambda: True
+        reader = FakeReader({'virtual': pad(), 'xbox#1': pad()})
+        with patch('core.pads.reader', return_value=reader), \
+                patch('core.hidhide.gaming_devices', return_value=[]), \
+                patch('core.hidhide.begin_session', return_value=(True, '')), \
+                patch('core.hidhide.end_session'), \
+                patch('core.hidhide.hide_more', return_value=1) as hide_more:
+            runtime = GamepadAssistRuntime({'enabled': True}, engine)
+            self.assertTrue(runtime.start()[0])
+            runtime.read_states()
+            engine.probe_virtual_key = lambda timeout=2.0: None   # re-plugged pad not found
+            reader.states['xbox#2'] = pad()
+            self.assertEqual(runtime.read_states(), {})
+            self.assertEqual(runtime.read_states(), {})           # still paused, no re-plug storm
+            engine.probe_virtual_key = lambda timeout=2.0: 'virtual'
+            runtime._last_probe = 0.0                              # retry interval elapsed
+            self.assertEqual(set(runtime.read_states()), {'1', '2'})
 
     def test_runtime_starts_a_hiding_session_and_ends_it(self):
         engine = FakeEngine()
@@ -531,10 +654,12 @@ class EngineMergeTests(unittest.TestCase):
 
 
 class RunControllerIntegrationTests(unittest.TestCase):
-    def controller(self, mapping):
+    def controller(self, mapping, running=True):
         from engine.run_controller import RunController
-        scene = SimpleNamespace(get_config=lambda: {'gamepad_mapping': mapping, 'buttons': []})
+        self.config = {'gamepad_mapping': mapping, 'buttons': []}
+        scene = SimpleNamespace(get_config=lambda: self.config, button_items=[])
         ctrl = RunController(scene, None)
+        ctrl._active = running            # run mode (the assist itself is always on, see sync_gamepad_assist)
         self.messages = []
         ctrl.gamepad_assist_message.connect(self.messages.append)
         return ctrl
@@ -561,7 +686,8 @@ class RunControllerIntegrationTests(unittest.TestCase):
                 patch('core.hidhide.gaming_devices', return_value=[]), \
                 patch('core.hidhide.begin_session', return_value=(True, '')), \
                 patch('core.hidhide.end_session') as end, \
-                patch('core.pads.reader', return_value=reader),                 patch.object(type(ctrl), '_smart_trigger') as smart:
+                patch('core.pads.reader', return_value=reader), \
+                patch.object(type(ctrl), '_smart_trigger') as smart:
             ctrl._start_gamepad_assist()
             self.assertIsNotNone(ctrl._gp_assist)
             ctrl._poll_gamepad_assist()
@@ -570,6 +696,50 @@ class RunControllerIntegrationTests(unittest.TestCase):
             smart.assert_called_with('space', 'r')
             end.assert_called_once()
             self.assertIsNone(ctrl._gp_assist)
+
+    def test_assist_stays_on_across_run_mode_switches(self):
+        # edit mode forwards everything; run mode maps; switching never unhides or re-plugs
+        ctrl = self.controller({'enabled': True, 'controllers': {'1': {'buttons': {'A': 'space'}}}}, running=False)
+        reader = FakeReader({'virtual': PadState(connected=True), 'p:1#1': pad(buttons=frozenset({'A'}))})
+        engine = FakeEngine()
+        with patch('core.gamepad_assist.driver_status', return_value={'vigem': 'ok', 'hidhide': 'ok'}), \
+                patch('engine.run_controller.GamepadEngine.get', return_value=engine), \
+                patch('engine.run_controller.GamepadEngine.shutdown_singleton') as unplug, \
+                patch('core.hidhide.gaming_devices', return_value=[]), \
+                patch('core.hidhide.begin_session', return_value=(True, '')) as begin, \
+                patch('core.hidhide.end_session') as end, \
+                patch('core.pads.reader', return_value=reader), \
+                patch.object(type(ctrl), '_smart_trigger') as smart:
+            ctrl.sync_gamepad_assist()                    # app start / profile loaded, edit mode
+            runtime = ctrl._gp_assist
+            self.assertEqual((runtime.mode, ctrl._gp_idle_timer.isActive()), ('pass', True))
+            ctrl._idle_gamepad_tick()
+            self.assertEqual(engine.pressed, {'A'})        # forwarded unchanged
+            smart.assert_not_called()                      # and no key action in edit mode
+            ctrl._active = True                            # enter run mode
+            ctrl._start_gamepad_assist()
+            self.assertIs(ctrl._gp_assist, runtime)
+            self.assertEqual((runtime.mode, ctrl._gp_idle_timer.isActive()), ('map', False))
+            ctrl._poll_gamepad_assist()
+            smart.assert_called_with('space', 'p')
+            self.assertEqual(engine.pressed, set())        # A is mapped to a key now, not forwarded
+            ctrl.stop()                                    # back to edit mode
+            smart.assert_called_with('space', 'r')
+            self.assertIs(ctrl._gp_assist, runtime)
+            self.assertEqual(runtime.mode, 'pass')
+            self.assertTrue(ctrl._gp_idle_timer.isActive())
+            self.assertEqual((begin.call_count, end.call_count, unplug.call_count), (1, 0, 0))
+            self.config = {'gamepad_mapping': {'enabled': False}, 'buttons': []}
+            ctrl.sync_gamepad_assist()                    # switched off in the dialog
+            self.assertIsNone(ctrl._gp_assist)
+            end.assert_called_once()
+            self.assertFalse(ctrl._gp_idle_timer.isActive())
+
+    def test_no_toasts_while_editing(self):
+        ctrl = self.controller({'enabled': True}, running=False)
+        with patch('core.gamepad_assist.driver_status', return_value={'vigem': 'ok', 'hidhide': 'missing'}):
+            ctrl.sync_gamepad_assist()
+        self.assertEqual((ctrl._gp_assist, self.messages), (None, []))
 
 
 class UiTests(unittest.TestCase):

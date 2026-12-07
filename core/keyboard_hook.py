@@ -367,6 +367,10 @@ def _hook_proc(nCode, wParam, lParam):
             if kb.dwExtraInfo != INJECT_MAGIC:
                 scan = kb.scanCode & 0xFF
                 ext = bool(kb.flags & LLKHF_EXTENDED)
+                if scan == 0x36:
+                    # 右 Shift 不是扩展键, 但钩子里常带着扩展标志 (实测 SendInput
+                    # 发 0x36 也是), 统一成不带, 和 _resolve_scan('right shift') 对上
+                    ext = False
                 key = (scan, ext)
                 is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
                 is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)

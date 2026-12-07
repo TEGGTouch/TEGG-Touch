@@ -10,6 +10,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import QFont, QPainter, QColor, QPen
 
+from views.ui_components import ui_text
 from core.i18n import t, get_font
 
 
@@ -118,6 +119,9 @@ class VoiceHudWidget:
             "click": t("voice_dialog.action_click"),
             "press": t("voice_dialog.action_press"),
             "release": t("voice_dialog.action_release"),
+            "tap": t("voice_dialog.action_click"),
+            "repeat": ui_text("连击", "Repeat"),
+            "stop": ui_text("停止", "Stop"),
         }
         action_text = action_map.get(action, action)
         text = f"{phrase}  \u2192  {keys}  [{action_text}]"

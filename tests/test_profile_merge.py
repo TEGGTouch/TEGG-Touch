@@ -86,6 +86,27 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(out['voice_commands'], src['voice_commands'])
         self.assertEqual(src, src_profile())
 
+    def test_voice2_mapping_travels(self):
+        src = src_profile()
+        src.update({'voice_mode': 'v2',
+                    'voice2_bindings': {'p1': {'keys': 'xmacro:Dash', 'action': 'auto'}, 'p2': {'keys': 'f'},
+                                        'p3': {'keys': ''}},
+                    'voice2_phrases': {'p1': {'text': '冲刺', 'lang': 'zh'}, 'p2': {'text': '交互', 'lang': 'zh'}}})
+        out = pm.merge(src, dst_profile(), {pm.VOICE}, 'overwrite')
+        self.assertEqual(out['voice_mode'], 'v2')
+        self.assertEqual(set(out['voice2_bindings']), {'p1', 'p2', 'p3'})
+        self.assertEqual(out['voice2_phrases'], src['voice2_phrases'])
+        self.assertIn('Dash', [m['name'] for m in out['xmacros']])        # macro used by a phrase comes along
+        # append: the target keeps its version and its own phrase settings, gains only what it lacks
+        dst = dst_profile()
+        dst.update({'voice_mode': 'v1', 'voice2_bindings': {'p2': {'keys': 'g'}}})
+        out = pm.merge(src, dst, {pm.VOICE}, 'append')
+        self.assertEqual(out['voice_mode'], 'v1')
+        self.assertEqual(out['voice2_bindings']['p2'], {'keys': 'g'})
+        self.assertEqual(out['voice2_bindings']['p1']['keys'], 'xmacro:Dash')
+        self.assertNotIn('p3', out['voice2_bindings'])                    # unmapped phrases are not copied
+        self.assertEqual(out['voice2_phrases'], {'p1': {'text': '冲刺', 'lang': 'zh'}})
+
     def test_global_always_overwrites(self):
         out = pm.merge(src_profile(), dst_profile(), {pm.GLOBAL}, 'append')
         self.assertEqual(out['transparency'], 0.4)

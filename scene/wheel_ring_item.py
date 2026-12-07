@@ -108,6 +108,10 @@ class WheelRingItem(QGraphicsObject):
     def boundingRect(self) -> QRectF:
         return self._hit_path.boundingRect().adjusted(-2, -2, 2, 2)
 
+    def selection_path(self) -> QPainterPath:
+        """选中 / 配置刷发光用: 实际画出来的形状 (比命中区域缩进 VISUAL_INSET, 扇区之间有缝)。"""
+        return self._visual_path
+
     def shape(self) -> QPainterPath:
         """精确碰撞检测 — 使用碰撞路径（比视觉区域各方向大 VISUAL_INSET）"""
         return self._hit_path

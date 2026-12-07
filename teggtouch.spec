@@ -72,6 +72,34 @@ _FFMPEG = ('avcodec-', 'avformat-', 'avutil-', 'swresample-', 'swscale-', 'ffmpe
 a.binaries = [b for b in a.binaries
               if not any(part in b[0].replace('\\', '/').rsplit('/', 1)[-1].lower() for part in _FFMPEG)]
 
+# VC++ 运行库: PyQt6 自带 2020 年的 MSVCP140 14.26, 冻结版里它会在 main.py 的 msvc_runtime.preload() 之前
+# 就被加载 → 语音V2 (onnxruntime 要 >= 14.30) 永远提示"请重启"。打包时换成本机 System32 的新版
+# (向下兼容, 可随程序分发), 进程里就只有新版运行库。
+_VC_RUNTIME = ('msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+
+
+def _newer_vc_runtime(binaries):
+    import os as _os
+    import sys as _sys
+    if SPECPATH not in _sys.path:
+        _sys.path.insert(0, SPECPATH)
+    from core.msvc_runtime import MIN_VERSION, _file_version
+    sysdir = _os.path.join(_os.environ.get('SystemRoot', r'C:\Windows'), 'System32')
+    out = []
+    for dest, src, kind in binaries:
+        name = dest.replace('\\', '/').rsplit('/', 1)[-1].lower()
+        new = _os.path.join(sysdir, name)
+        if name in _VC_RUNTIME and _os.path.isfile(new):
+            v_new, v_old = _file_version(new), _file_version(src)
+            if v_new and v_new[:2] >= MIN_VERSION and (v_old is None or v_new > v_old):
+                print(f'VC runtime: {dest} {v_old} -> {v_new} (System32)')
+                src = new
+        out.append((dest, src, kind))
+    return out
+
+
+a.binaries = _newer_vc_runtime(a.binaries)
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
@@ -109,6 +137,7 @@ mcp_a = Analysis(
     excludes=a_excludes,
     noarchive=False,
 )
+mcp_a.binaries = _newer_vc_runtime(mcp_a.binaries)
 mcp_pyz = PYZ(mcp_a.pure)
 mcp_exe = EXE(
     mcp_pyz,

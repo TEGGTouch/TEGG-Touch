@@ -694,7 +694,7 @@ class WheelStyleDialog(QDialog):
 
         self._init_ui()
         from views.ui_components import finish_dialog
-        finish_dialog(self, (1280, 820), actions=[self._reset_btn, t("wheel_style.cancel"), t("wheel_style.save")], columns=False, guidance=('① 选择轮盘样式 → ② 调整环与分区 → ③ 确定', '1 Choose a wheel style → 2 Set rings and sectors → 3 Confirm'), accent=ROSE_ACCENT)
+        finish_dialog(self, (1280, 820), actions=[self._clear_btn, self._reset_btn, t("wheel_style.cancel"), t("wheel_style.save")], columns=False, guidance=('① 选择轮盘样式 → ② 调整环与分区 → ③ 确定', '1 Choose a wheel style → 2 Set rings and sectors → 3 Confirm'), accent=ROSE_ACCENT)
         self._select_type(self._selected_type)
         self._center_on_screen()
         self._drag_pos = None
@@ -895,6 +895,21 @@ class WheelStyleDialog(QDialog):
         self._reset_btn.clicked.connect(self._on_reset_sectors)
         info_panel.addWidget(self._reset_btn)
 
+        # 清空轮盘 (与重置同行): 点了先弹确认框, 写清楚要清空什么
+        self._clear_btn = QPushButton(t("wheel_style.clear_wheel"))
+        self._clear_btn.setFixedHeight(40)
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.setFont(_make_font(fn, 14))
+        self._clear_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {C_CARD_NORMAL}; color: #E0E0E0;
+                border: none; border-radius: 6px;
+            }}
+            QPushButton:hover {{ background: {C_CARD_HOVER}; }}
+        """)
+        self._clear_btn.clicked.connect(self._on_clear_clicked)
+        info_panel.addWidget(self._clear_btn)
+
         cancel_btn = QPushButton(t("wheel_style.cancel"))
         cancel_btn.setFixedHeight(40)
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1087,6 +1102,30 @@ class WheelStyleDialog(QDialog):
         if self._selected_type == 'dual':
             from core.constants import default_wheel_outer_sectors
             self._result['reset_outer_sectors'] = default_wheel_outer_sectors()
+        self.settings_changed.emit(self._result)
+        self.accept()
+
+    def _on_clear_clicked(self):
+        if self._confirm_clear():
+            self._on_clear_wheel()
+
+    def _confirm_clear(self) -> bool:
+        from views.profile_manager_dialog import _StyledConfirmDialog
+        dialog = _StyledConfirmDialog(t("wheel_style.clear_confirm_title"), t("wheel_style.clear_confirm_msg"),
+                                      parent=self, accent_color="#B91C1C")
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def _on_clear_wheel(self):
+        """清空整个轮盘: 所有方向和圆环的名称、动作清空, 延迟回默认 (轮盘样式不变), 立即保存并关闭。"""
+        self._result = {
+            'wheel_mode': self._selected_type,
+            'wheel_enlarged': self._selected_type in ('large', 'double'),
+            'wheel_center_ring_visible': self._center_ring_visible,
+            'wheel_middle_ring_visible': self._middle_ring_visible,
+            'wheel_center_ring_mode': self._center_ring_mode,
+            'wheel_inner_ring_mode': self._middle_ring_mode,
+            'clear_actions': True,
+        }
         self.settings_changed.emit(self._result)
         self.accept()
 

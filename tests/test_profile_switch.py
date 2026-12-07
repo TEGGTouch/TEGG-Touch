@@ -281,6 +281,96 @@ class RuntimeSwitchTests(unittest.TestCase):
         copied = self.window._scene.copy_button(self.switch)
         self.assertNotEqual(copied.data.switch_id, self.switch.data.switch_id)
 
+    # ── 2026-12-03: 定义共享, 位置大小按方案; 只在目标方案 + 放置方案显示 ──
+    def switch_in_scene(self):
+        return next((it for it in self.window._scene.button_items if it.data.btn_type == 'profile_switch'), None)
+
+    def go(self, name):
+        self.window._on_profile_switched(name)
+        app.processEvents()
+
+    def shared(self):
+        with open(self.switch_file, encoding='utf-8') as source:
+            return json.load(source)
+
+    def test_position_and_size_are_saved_per_profile(self):
+        self.assertEqual(self.switch.data.home_profile, 'A')
+        self.switch.data.x, self.switch.data.y, self.switch.data.w, self.switch.data.h = -500, -300, 100, 100
+        self.window._scene.save_config()
+        self.go('B')
+        in_b = self.switch_in_scene()
+        self.assertEqual((in_b.data.x, in_b.data.y, in_b.data.w), (-500, -300, 100))   # first time: last used place
+        in_b.data.x, in_b.data.y, in_b.data.w, in_b.data.h = 400, 250, 160, 160
+        self.window._scene.save_config()
+        self.go('A')
+        in_a = self.switch_in_scene()
+        self.assertEqual((in_a.data.x, in_a.data.y, in_a.data.w), (-500, -300, 100))   # A kept its own
+        self.go('B')
+        self.assertEqual(self.switch_in_scene().data.w, 160)
+        with open(config._profile_path('A'), encoding='utf-8') as source:
+            layouts = json.load(source)['switch_layouts']
+        self.assertEqual(layouts[in_a.data.switch_id]['x'], -500)
+
+    def test_name_and_triggers_are_shared(self):
+        self.switch.data.name = '切方案'
+        self.window._scene.save_config()
+        self.go('C')
+        self.assertEqual(self.switch_in_scene().data.name, '切方案')
+
+    def test_only_shown_in_destinations_and_the_profile_it_was_placed_in(self):
+        self.switch.data.profile_actions = {'lclick': {'mode': 'fixed', 'profiles': ['B']}}
+        self.switch.data.__post_init__()
+        self.window._scene.save_config()
+        self.go('C')
+        self.assertIsNone(self.switch_in_scene())                       # neither home nor destination
+        self.window._scene.save_config()                                # saving in C must not drop it
+        self.assertEqual(len(self.shared()), 1)
+        self.go('B')
+        self.assertIsNotNone(self.switch_in_scene())                    # destination
+        self.go('A')
+        self.assertIsNotNone(self.switch_in_scene())                    # placed here
+
+    def test_delete_asks_and_removes_it_from_every_profile(self):
+        from unittest.mock import patch as _patch
+        from views.profile_switch_dialog import ProfileSwitchDialog
+        self.window.to_edit()
+        dialog = ProfileSwitchDialog(self.switch, self.window, profiles=config.list_profiles())
+        deleted = []
+        dialog.deleted.connect(deleted.append)
+        with _patch.object(ProfileSwitchDialog, '_confirm_delete', return_value=False):
+            dialog._delete()
+        self.assertEqual(deleted, [])                                   # 否: kept
+        with _patch.object(ProfileSwitchDialog, '_confirm_delete', return_value=True):
+            dialog._delete()
+        self.assertEqual(deleted, [self.switch])
+        self.window._on_button_deleted(self.switch)
+        self.assertEqual(self.shared(), [])
+        self.go('B')
+        self.assertIsNone(self.switch_in_scene())
+
+    def test_renaming_a_profile_follows_in_switch_buttons(self):
+        self.window.to_edit()
+        self.go('B')
+        self.assertTrue(config.rename_profile('A', 'A2'))
+        saved = self.shared()[0]
+        self.assertEqual(saved['home_profile'], 'A2')
+        self.assertIn('A2', saved['profile_actions']['hover']['profiles'])
+        self.assertNotIn('A', saved['profile_actions']['hover']['profiles'])
+
+    def test_old_shared_button_is_placed_in_the_current_profile_and_keeps_its_place(self):
+        legacy = dict(self.shared()[0], x=-111, y=-222)
+        legacy.pop('home_profile', None)
+        legacy['profile_actions'] = {'lclick': {'mode': 'fixed', 'profiles': ['B']}}
+        with open(self.switch_file, 'w', encoding='utf-8') as out:
+            json.dump([legacy], out)
+        self.window._on_profile_switched('C', save_current=False)       # first load after the update
+        app.processEvents()
+        item = self.switch_in_scene()
+        self.assertEqual((item.data.x, item.data.y, item.data.home_profile), (-111, -222, 'C'))
+        self.assertEqual(self.shared()[0]['home_profile'], 'C')
+        self.go('B')
+        self.assertEqual(self.switch_in_scene().data.x, -111)          # same place copied to every profile
+
     def test_old_hover_and_click_are_released_and_destination_uses_new_bindings(self):
         normal = next(it for it in self.window._scene.button_items if it.data.btn_type == 'normal')
         normal._hover_sm.enter()
@@ -374,7 +464,7 @@ class RuntimeSwitchTests(unittest.TestCase):
     def test_toolbar_entry_matches_add_button_width_and_sliders_use_two_rows(self):
         toolbar = self.window._edit_toolbar
         self.assertEqual(toolbar._switch_btn.width(), toolbar._add_kb_btn.width())
-        # 方案切换入口在「鼠标+语音」标签页里, 位于顶部方案列表下方
+        # 方案切换入口在「鼠标辅助」标签页里, 位于顶部方案列表下方
         self.assertTrue(toolbar._input_stack.widget(0).isAncestorOf(toolbar._switch_btn))
         self.assertGreater(toolbar._switch_btn.mapTo(toolbar, QPoint()).y(),
                            toolbar._profile_btn.mapTo(toolbar, QPoint()).y())

@@ -107,6 +107,13 @@ class RunSelectionTests(unittest.TestCase):
         cfg['key_remap_mode'] = 'zone'
         self.assertEqual(sorted(r['src'] for r in self.remaps_for(cfg)), ['q', 'w'])
 
+    def test_profile_switch_off_installs_nothing(self):
+        """「我的键盘」底栏「运行时启用键盘辅助」关掉: 两种模式都不装映射"""
+        for mode in ('single', 'zone'):
+            cfg = {'key_remaps': [{'src': 'a', 'dst': 'b'}], 'key_zones': [{'keys': ['q'], 'dst': 'up'}],
+                   'key_remap_mode': mode, 'key_remap_enabled': False}
+            self.assertEqual(self.remaps_for(cfg), [])
+
 
 class ProfileDataTests(unittest.TestCase):
     def test_mode_and_zones_roundtrip_per_profile(self):

@@ -123,15 +123,16 @@ try {
 
 # Src 智能判定: 优先看 $TmpRoot 是否平铺有 TEGGTouch.exe; 若没有, 找包裹了 exe 的唯一子目录.
 $Src = $null
-if (Test-Path (Join-Path $TmpRoot "TEGGTouch.exe")) {
+$ExeName = Split-Path -Leaf $ExePath      # TEGGTouch.exe, or ProjectTouch.exe for the internal edition
+if (Test-Path (Join-Path $TmpRoot $ExeName)) {
     $Src = $TmpRoot
 } else {
     foreach ($d in Get-ChildItem -Path $TmpRoot -Directory) {
-        if (Test-Path (Join-Path $d.FullName "TEGGTouch.exe")) { $Src = $d.FullName; break }
+        if (Test-Path (Join-Path $d.FullName $ExeName)) { $Src = $d.FullName; break }
     }
 }
 if (-not $Src) {
-    Log "ERROR: TEGGTouch.exe not found in extracted zip"
+    Log "ERROR: $ExeName not found in extracted zip"
     SetStatus "新版本文件结构异常, 升级中止"
     Start-Sleep -Seconds 3
     if ($splash) { $splash.Close() }

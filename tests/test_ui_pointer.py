@@ -286,12 +286,21 @@ class PointerTests(unittest.TestCase):
         self.router.timer.stop()
         self.assertEqual(result, [QDialog.DialogCode.Accepted])
 
-    def test_normal_mode_keeps_native_mouse_and_existing_renderer(self):
+    def system_mode(self):
+        """normal mode reads QCursor.pos(); stand it in with the model position"""
         self.source._model.independent = False
+        self.source.position = lambda: QPoint(round(self.source._model.position[0]),
+                                              round(self.source._model.position[1]))
+
+    def test_normal_mode_keeps_native_mouse_but_draws_above_our_windows(self):
+        self.system_mode()
         self.router.tick()
-        self.assertFalse(self.router.layer.isVisible())
-        self.assertTrue(self.cursor.isVisible())
-        self.assertIsNone(QApplication.overrideCursor())
+        # the drawn cursor is painted by the topmost layer (above toolbars), the native arrow is blanked
+        self.assertTrue(self.router.layer.isVisible())
+        self.assertFalse(self.cursor.isVisible())
+        self.assertEqual(QApplication.overrideCursor().shape(), Qt.CursorShape.BlankCursor)
+        self.assertIsNotNone(self.router.layer._stock)          # stock hand over the toolbar button
+        self.assertFalse(self.run._pointer_ui_active)            # input is not routed in normal mode
         clicked = Mock()
         self.button.clicked.connect(clicked)
         for kind, button_state in ((QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
@@ -300,6 +309,22 @@ class PointerTests(unittest.TestCase):
                 Qt.MouseButton.LeftButton, button_state, Qt.KeyboardModifier.NoModifier)
             QApplication.sendEvent(self.button, event)
         clicked.assert_called_once()
+
+    def test_normal_mode_layer_follows_hover_shape_and_cursor_switch(self):
+        self.system_mode()
+        self.router.tick()
+        self.assertIsNotNone(self.router.layer._stock)                       # hand over the button
+        self.move(self.scene_point(900, 600))                                # game area: drawn arrow
+        self.assertIsNone(self.router.layer._stock)
+        self.assertTrue(self.router.layer.isVisible())
+        self.router.set_drawn(False)                                         # F3 off: native arrow back
+        self.assertFalse(self.router.layer.isVisible())
+        self.assertFalse(self.cursor.isVisible())
+        self.assertIsNone(QApplication.overrideCursor())
+        self.router.set_drawn(True)
+        self.assertTrue(self.router.layer.isVisible())
+        self.router.stop()
+        self.assertIsNone(QApplication.overrideCursor())
 
     def test_cursor_layer_is_nonactivating_and_input_transparent(self):
         flags = self.router.layer.windowFlags()
@@ -422,3 +447,25 @@ class LifecycleTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class HideButtonsKeepsCursorTests(unittest.TestCase):
+    """F7 (隐藏按键) hides only the buttons: the drawn cursor follows F3 alone, because in games that hide or
+    lock the system arrow it is the only pointer left for finding the run toolbar."""
+
+    def test_toggle_buttons_never_touches_the_cursor(self):
+        from views.overlay_window import OverlayWindow
+        button = Mock()
+        win = SimpleNamespace(
+            _buttons_hidden=False, _current_mode='run', _cursor_visible=True,
+            _scene=SimpleNamespace(button_items=[button], wheel_items=[], outer_wheel_items=[], ring_item=None,
+                                   inner_ring_item=None, center_ring_sector_items=[], inner_ring_sector_items=[],
+                                   wheel_visible=False, _update_ring_visibility=Mock()),
+            _set_drawn_cursor=Mock(), _run_toolbar=Mock(), _persist_view_state=Mock())
+        for mode in ('run', 'edit'):
+            win._current_mode = mode
+            OverlayWindow._toggle_buttons_visibility(win)           # hide
+            OverlayWindow._toggle_buttons_visibility(win)           # show
+        self.assertEqual([c.args for c in button.setVisible.call_args_list], [(False,), (True,)] * 2)
+        win._set_drawn_cursor.assert_not_called()
+        self.assertEqual(win._cursor_visible, True)

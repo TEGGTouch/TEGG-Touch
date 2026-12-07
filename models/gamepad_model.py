@@ -35,6 +35,11 @@ class GamepadStickData:
     release_threshold_ratio: float = 1.5   # 鼠标距圆心 > R×ratio 释放
     sensitivity_curve: str = "linear"      # 'linear' | 'square' (仅 analog)
     eight_way: bool = False                # 八方向锁定 (老 RPG 用; 仅 analog)
+    # 激活方式 (摇杆什么时候开始工作, 和激活后输出什么是两回事):
+    #   'hover' = 鼠标进圆圈就激活 (旧行为); 'hold' = 在圆圈里按住 activation_keys 才激活, 松开就停
+    activation: str = "hover"
+    activation_keys: str = "mouse:left"    # 键盘键或鼠标左/右/中/侧键, '+' 连接的组合键要全部按住
+    confine_cursor: bool = True            # 按住按键模式: 按住期间光标不出圈 (拖到边缘停在边上, 松开恢复)
 
     # WASD 模式: 圆盘 8 扇区 → 方向键, 斜向同时触发相邻两键 (可填任意键/组合键)
     wasd_up: str = "w"

@@ -7,6 +7,7 @@ import unittest
 import zipfile
 
 from core.update_installer import _UPDATER_PS1
+from core.update_manifest import EXE_NAME, PRODUCT
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows updater integration')
@@ -29,11 +30,11 @@ class InstallationTests(unittest.TestCase):
                 target = installed / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-            (installed / 'TEGGTouch.exe').write_bytes(b'old program')
+            (installed / EXE_NAME).write_bytes(b'old program')
             package = root / 'update.zip'
             with zipfile.ZipFile(package, 'w') as archive:
-                prefix = 'TEGGTouch_v0.5.2/' if nested else ''
-                archive.writestr(prefix + 'TEGGTouch.exe', b'new program')
+                prefix = PRODUCT + '_v0.5.2/' if nested else ''
+                archive.writestr(prefix + EXE_NAME, b'new program')
                 archive.writestr(prefix + '_internal/new.dll', b'new dependency')
                 for name in sentinels:
                     archive.writestr(prefix + name, b'must not overwrite')
@@ -59,12 +60,12 @@ function Start-Process {
             path.write_text(script, encoding='utf-8-sig')
             result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
                 '-WindowStyle', 'Hidden', '-File', str(path), '-WaitPid', '99999999', '-ZipPath', str(package),
-                '-InstallDir', str(installed), '-ExePath', str(installed / 'TEGGTouch.exe')],
+                '-InstallDir', str(installed), '-ExePath', str(installed / EXE_NAME)],
                 capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 4 if fail_copy else 0, result.stderr.decode(errors='replace'))
             for name, data in sentinels.items():
                 self.assertEqual((installed / name).read_bytes(), data)
-            self.assertEqual((installed / 'TEGGTouch.exe').read_bytes(), b'old program' if fail_copy else b'new program')
+            self.assertEqual((installed / EXE_NAME).read_bytes(), b'old program' if fail_copy else b'new program')
             self.assertEqual((installed / '.update_applied').exists(), not fail_copy)
             self.assertEqual((installed / 'test-started').exists(), not fail_copy)
             self.assertEqual(package.exists(), fail_copy)

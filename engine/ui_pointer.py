@@ -2,7 +2,11 @@
 
 Native input is unchanged in system mode. In independent mode a dedicated
 QPointingDevice identifies queued events, so native centre-position events
-cannot double-fire controls. Posting (not synchronously sending) mouse events
+cannot double-fire controls.
+
+The drawn cursor is always painted by the topmost PointerOverlay (both modes), so it
+stays above the toolbars, bubble, soft keyboard and dialogs; while it is shown the
+native arrow is blanked over our own windows (the overlay viewport, the toolbars ...). Posting (not synchronously sending) mouse events
 also lets modal dialog event loops keep receiving pointer updates.
 """
 
@@ -64,6 +68,7 @@ class UiPointerController(QObject):
         self._last_position = None
         self._last_click = None
         self._independent = False
+        self._blank = False              # app-wide BlankCursor override in force
         self._drawn = False
         self._hover_dispatch = False
         self._stack = {}
@@ -114,6 +119,7 @@ class UiPointerController(QObject):
         self.cancel()
         self.source.stop()
         self._set_independent(False)
+        self._set_blank(False)
         self.layer.hide()
 
     def set_drawn(self, enabled):
@@ -125,15 +131,23 @@ class UiPointerController(QObject):
             return
         self._independent = enabled
         if enabled:
-            QApplication.setOverrideCursor(QCursor(Qt.CursorShape.BlankCursor))
             attr = Qt.ApplicationAttribute.AA_DontUseNativeDialogs
             self._native_dialogs_disabled = not QApplication.testAttribute(attr)
             QApplication.setAttribute(attr, True)
         else:
-            QApplication.restoreOverrideCursor()
             if self._native_dialogs_disabled:
                 QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, False)
                 self._native_dialogs_disabled = False
+
+    def _set_blank(self, enabled):
+        """Hide the native arrow over every TEGG window while the overlay draws the cursor."""
+        if enabled == self._blank:
+            return
+        self._blank = enabled
+        if enabled:
+            QApplication.setOverrideCursor(QCursor(Qt.CursorShape.BlankCursor))
+        else:
+            QApplication.restoreOverrideCursor()
 
     def _view_for(self, widget):
         while alive(widget):
@@ -275,19 +289,19 @@ class UiPointerController(QObject):
         return QCursor(Qt.CursorShape.ArrowCursor)
 
     def update_display(self, target=None, on_ui=False):
+        # The scene cursor item stays parked: the overlay window paints it (above the toolbars).
+        self.cursor_item.stop_tracking()
+        shown = self.window.isVisible() and not self.window.isMinimized()
         if self.source.independent:
-            self.cursor_item.stop_tracking()
-            if self.window.isVisible() and not self.window.isMinimized() and (self._drawn or on_ui):
-                self.layer.present(self.source.position(), self.cursor_for(target))
-            else:
-                self.layer.hide()
+            self._set_blank(True)
+            visible = shown and (self._drawn or on_ui)
+        else:
+            visible = shown and self._drawn
+            self._set_blank(visible)
+        if visible:
+            self.layer.present(self.source.position(), self.cursor_for(target))
         else:
             self.layer.hide()
-            if self._drawn and self.window.isVisible() and not self.window.isMinimized():
-                if not self.cursor_item.isVisible():
-                    self.cursor_item.start_tracking()
-            else:
-                self.cursor_item.stop_tracking()
 
     def tick(self):
         if not self.window.isVisible() or self.window.isMinimized():
@@ -303,7 +317,9 @@ class UiPointerController(QObject):
         wheel = self.source.take_wheel_delta()
         if not self.source.independent:
             self.run.set_pointer_ui_active(False)
-            self.update_display()
+            # display only (native input untouched): which of our widgets is under the arrow, for its shape
+            target = self.hit_target(self.source.position())[0] if self._drawn else None
+            self.update_display(target)
             return
         position = self.source.position()
         if self._capture is not None and (not alive(self._capture) or not self._capture.isVisible()):

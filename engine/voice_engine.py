@@ -1,6 +1,7 @@
 """
 TEGG Touch (PyQt6) - voice_engine.py
-语音识别引擎 — 使用 Vosk + grammar 约束 + partial 提前触发实现离线语音指令检测。
+语音识别引擎 — 使用 Vosk + grammar 约束 + partial 提前触发实现离线语音指令检测
+(单字等很短的指令不提前触发, grammar 里带一组语气垃圾词, 见 match_command / build_grammar)。
 
 架构:
   VoiceEngine(QObject)  — 主线程 API，管理线程生命周期
@@ -26,6 +27,52 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core.constants import VOICE_MODELS_DIR, VOICE_SAMPLE_RATE, VOICE_CHUNK_SIZE, VOICE_MODEL_MAP
 
 logger = logging.getLogger(__name__)
+
+# ── 防误触 (2026-12-03, 用户反馈「轻叹一声也会触发」, 指令是单字「图」) ──
+# grammar 模式只能在指令词里挑最像的: 语气声 / 叹气会被硬套成最短的指令。
+# 1) 垃圾词: 把常见语气词也放进 grammar, 识别成它们就丢掉 (叹气落到「唉」而不是指令上);
+#    小模型词表里没有的词 (啊啊 / 嘶 / uh-huh) 不放, 否则 Vosk 只是告警跳过。
+# 2) 单字 / 很短的指令不提前触发: partial 里一出现「图」就触发, 实测「兔子」「图片」「土」都会误触;
+#    改为等说完的完整结果, 整句必须正好是这条指令 (「图片」→「图 [unk]」不算), 再看置信度。
+FILLER_WORDS = {
+    'zh-CN': ['啊', '嗯', '唉', '哦', '呃', '哎', '哈', '嘿', '喂', '哼', '呀', '诶', '哇', '嘛',
+              '呢', '吧', '嗯嗯', '哈哈', '呵呵', '咦', '噢'],
+    'en': ['uh', 'um', 'ah', 'oh', 'hmm', 'huh', 'er', 'eh', 'mm', 'ha', 'ugh', 'hm'],
+}
+SHORT_PHRASE_MIN_CONF = 0.6
+
+
+def is_short_phrase(phrase: str) -> bool:
+    """单个汉字, 或不超过 3 个字母的单个英文词: 太短, 容易被别的声音冒充。"""
+    text = (phrase or '').strip()
+    if not text or ' ' in text:
+        return False
+    if any('一' <= ch <= '鿿' for ch in text):
+        return len(text) == 1
+    return len(text) <= 3
+
+
+def build_grammar(phrases: list, language: str) -> list:
+    """指令词 + 垃圾词 (与指令重名的不加) + [unk]。"""
+    own = {p.strip().lower() for p in phrases}
+    fillers = [w for w in FILLER_WORDS.get(language, []) if w.lower() not in own]
+    return list(phrases) + fillers + ["[unk]"]
+
+
+def match_command(text: str, cmd_map: dict, final: bool, word_confs=None):
+    """识别文本 → 命中的指令 label, 否则 None。短指令只认完整结果且置信度够。"""
+    text = (text or '').strip()
+    if not text:
+        return None
+    label = text.lower().replace(' ', '_')
+    if label not in cmd_map:
+        return None
+    if is_short_phrase(cmd_map[label][0]):
+        if not final:
+            return None
+        if word_confs and min(word_confs) < SHORT_PHRASE_MIN_CONF:
+            return None
+    return label
 
 # 同进程内已为某父目录建立的虚拟盘符映射: parent_dir -> drive (如 "D:\\自己...": "Z:")
 # 复用它 → 每次启动语音不再吃掉一个新盘符。盘符池仅 Z→Q 共 10 个,
@@ -234,8 +281,8 @@ class _VoiceThread(QThread):
         if not self._emit_audio:
             return
 
-        # grammar 约束: 只识别配置的指令词
-        grammar_list = list(raw_phrases) + ["[unk]"]
+        # grammar 约束: 只识别配置的指令词 (+ 语气垃圾词, 识别成它们就丢掉)
+        grammar_list = build_grammar(raw_phrases, self._language)
         grammar_json = json.dumps(grammar_list, ensure_ascii=False)
         rec = _vosk.KaldiRecognizer(model, VOICE_SAMPLE_RATE, grammar_json)
         rec.SetWords(True)
@@ -275,27 +322,28 @@ class _VoiceThread(QThread):
                     # Final result
                     result = json.loads(rec.Result())
                     text = result.get('text', '').strip()
-                    if text:
-                        label = text.lower().replace(' ', '_')
-                        if label in cmd_map:
-                            phrase, keys, action = cmd_map[label]
-                            latency_ms = int((_time.perf_counter() - chunk_ts) * 1000)
-                            if self._running:
-                                self.command_recognized.emit(phrase, keys, action, latency_ms)
+                    confs = [w.get('conf', 1.0) for w in result.get('result', [])]
+                    label = match_command(text, cmd_map, final=True, word_confs=confs)
+                    if label is None and text:
+                        logger.debug("语音: 完整结果 %r 未触发 (conf=%s)", text, confs)
+                    if label is not None:
+                        phrase, keys, action = cmd_map[label]
+                        latency_ms = int((_time.perf_counter() - chunk_ts) * 1000)
+                        if self._running:
+                            self.command_recognized.emit(phrase, keys, action, latency_ms)
                 else:
                     # Partial result — 提前触发 (低延迟)
                     partial = json.loads(rec.PartialResult())
                     text = partial.get('partial', '').strip()
-                    if text:
-                        label = text.lower().replace(' ', '_')
-                        if label in cmd_map:
-                            phrase, keys, action = cmd_map[label]
-                            latency_ms = int((_time.perf_counter() - chunk_ts) * 1000)
-                            if self._running:
-                                self.command_recognized.emit(phrase, keys, action, latency_ms)
-                            # 重置识别器以防重复触发
-                            rec = _vosk.KaldiRecognizer(model, VOICE_SAMPLE_RATE, grammar_json)
-                            rec.SetWords(True)
+                    label = match_command(text, cmd_map, final=False)
+                    if label is not None:
+                        phrase, keys, action = cmd_map[label]
+                        latency_ms = int((_time.perf_counter() - chunk_ts) * 1000)
+                        if self._running:
+                            self.command_recognized.emit(phrase, keys, action, latency_ms)
+                        # 重置识别器以防重复触发
+                        rec = _vosk.KaldiRecognizer(model, VOICE_SAMPLE_RATE, grammar_json)
+                        rec.SetWords(True)
         finally:
             # 先停掉音频信号发射，再关闭流
             self._emit_audio = False

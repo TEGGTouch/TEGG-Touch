@@ -9,7 +9,9 @@ configuration, so we write down exactly what we change *before* changing it
   - our executable added to the whitelist,
   - devices we added to the blacklist,
   - the cloak switched on (only if it was off before).
-If TEGG Touch dies while hiding, recover_if_needed() undoes it on the next start.
+If TEGG Touch dies while hiding, a watchdog process (core/hidhide_watchdog.py,
+started with the first session) undoes it within a second; recover_if_needed() on
+the next start is the second line of defence.
 
 Newer HidHide sources add a per-process "session blacklist" that the driver clears
 on process exit; switch to it once an official release ships it.
@@ -230,8 +232,10 @@ def is_virtual(device: dict) -> bool:
     return any(_on_virtual_bus(p) for p in dict.fromkeys(x for x in (base, path) if x))
 
 
-def gaming_devices(output: str | None = None) -> list[dict]:
-    """Physical gaming devices from `--dev-gaming` (JSON), virtual pads excluded."""
+def gaming_devices(output: str | None = None, include_absent: bool = False) -> list[dict]:
+    """Physical gaming devices from `--dev-gaming` (JSON), virtual pads excluded.
+    include_absent: also controllers Windows remembers but that are off / unplugged right now
+    (hiding them up front means they are hidden from the moment they come back)."""
     if output is None:
         rc, output = run_cli('--dev-gaming')
         if rc != 0:
@@ -249,7 +253,8 @@ def gaming_devices(output: str | None = None) -> list[dict]:
     devices, seen = [], set()
     for device in found:
         path = device['deviceInstancePath']
-        if path in seen or is_virtual(device) or str(device.get('present', 'true')).lower() == 'false':
+        absent = str(device.get('present', 'true')).lower() == 'false'
+        if path in seen or is_virtual(device) or (absent and not include_absent):
             continue
         seen.add(path)
         devices.append(device)
@@ -304,6 +309,7 @@ def begin_session(app_paths: list[str], device_paths: list[str]) -> tuple[bool, 
         'time': time.time(),
     }
     _write_session(plan)      # intent first: a crash after this point is recoverable
+    _ensure_watchdog()
     for app in plan['apps']:
         run_cli('--app-reg', app)
     for device in plan['devices']:
@@ -316,6 +322,49 @@ def begin_session(app_paths: list[str], device_paths: list[str]) -> tuple[bool, 
     log.info("HidHide session: %d app(s), %d device(s), cloak switched=%s",
              len(plan['apps']), len(plan['devices']), plan['cloak_on'])
     return True, ''
+
+
+_watchdog = None
+
+
+def _ensure_watchdog():
+    """Start the crash watchdog once per process (it outlives us only to clean up)."""
+    global _watchdog
+    if _watchdog is not None and _watchdog.poll() is None:
+        return
+    pid = str(os.getpid())
+    if getattr(sys, 'frozen', False):
+        cmd = [sys.executable, '--hidhide-watchdog', pid]
+    else:
+        main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'main.py')
+        cmd = [sys.executable, main_py, '--hidhide-watchdog', pid]
+    try:
+        _watchdog = subprocess.Popen(
+            cmd, cwd=os.path.dirname(cmd[1] if len(cmd) == 4 else sys.executable),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0),
+            close_fds=True)
+        log.info("HidHide watchdog started (pid %s)", _watchdog.pid)
+    except Exception:
+        log.exception("HidHide watchdog could not start (restore falls back to the next start)")
+
+
+def hide_more(device_paths: list[str]) -> int:
+    """Add devices to the running session (a controller connected after hiding began).
+    Recorded before hiding, like begin_session. Returns how many were added."""
+    plan = _read_session()
+    if plan is None:
+        return 0
+    hidden = {d.upper() for d in hidden_devices()}
+    new = [d for d in dict.fromkeys(device_paths) if d.upper() not in hidden]
+    if not new:
+        return 0
+    plan['devices'] = list(plan.get('devices', [])) + new
+    _write_session(plan)
+    for device in new:
+        run_cli('--dev-hide', device)
+    log.info("HidHide session: hid %d more device(s)", len(new))
+    return len(new)
 
 
 def end_session() -> bool:

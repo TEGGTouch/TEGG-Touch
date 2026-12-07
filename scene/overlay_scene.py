@@ -295,6 +295,7 @@ class OverlayScene(QGraphicsScene):
     button_double_clicked = pyqtSignal(object)  # TouchButtonItem
     toast_requested = pyqtSignal(str)           # toast 文字
     wheel_rebuilt = pyqtSignal()                # 轮盘重建完成（需要重新设置透明度等）
+    selection_moved = pyqtSignal()              # 整盘拖动时轮盘 / 选中按钮位置变了 (选中外框要跟着走)
 
     def __init__(self):
         super().__init__()
@@ -326,6 +327,9 @@ class OverlayScene(QGraphicsScene):
         self._wheel_style_btn = None
         self._wheel_resize_btn = None
         self._wheel_drag_disk = None     # 编辑模式整盘拖动盘 (覆盖圆心空洞)
+        # 框选 / 多选: 轮盘作为一个整体参与 (它不走 Qt 的选中, 自己记一个开关)
+        self.wheel_selected = False
+        self._wheel_group = []           # 整盘拖动时跟着走的选中按钮 [(item, 按下时 pos)]
 
         # 场景内自定义 Tooltip（替代 Qt 原生 setToolTip）
         from scene.tooltip_item import TooltipItem
@@ -408,6 +412,28 @@ class OverlayScene(QGraphicsScene):
 
     # ── 配置加载/保存 ──
 
+    profile_name = None          # 当前方案名, overlay_window 在 load_from_config 前设置
+
+    def _switches_for_profile(self, config: dict) -> list:
+        """本方案显示的方案切换按钮: 目标方案 + 放它的方案; 位置大小用本方案存的, 没有就用上次的。
+        旧版共享按钮没有 home_profile: 记成当前方案 (它原本就出现在这里)。"""
+        from core.profile_switch import GEOMETRY, load_switch_buttons, save_switch_buttons, visible_in
+        shared = load_switch_buttons()
+        if self.profile_name is not None and any(not b.get('home_profile') for b in shared):
+            for b in shared:
+                b.setdefault('home_profile', '')
+                if not b['home_profile']:
+                    b['home_profile'] = self.profile_name
+            save_switch_buttons(shared)
+        layouts = config.get('switch_layouts') or {}
+        out = []
+        for b in shared:
+            if not visible_in(b, self.profile_name):
+                continue
+            geo = layouts.get(b.get('switch_id')) or {}
+            out.append(dict(b, **{k: geo[k] for k in GEOMETRY if k in geo}))
+        return out
+
     def load_from_config(self, config: dict):
         """从配置数据创建所有 Item — 替代旧版 redraw_all()
 
@@ -420,8 +446,7 @@ class OverlayScene(QGraphicsScene):
 
         self._config = config
         buttons = config.get('buttons', [])
-        from core.profile_switch import load_switch_buttons
-        buttons = [b for b in buttons if b.get('type') != 'profile_switch'] + load_switch_buttons()
+        buttons = [b for b in buttons if b.get('type') != 'profile_switch'] + self._switches_for_profile(config)
         offset_x = self.sceneRect().width() / 2
         offset_y = self.sceneRect().height() / 2
 
@@ -600,6 +625,53 @@ class OverlayScene(QGraphicsScene):
         items += list(self.inner_ring_sector_items)
         return items
 
+    def _live_wheel_items(self) -> list:
+        """轮盘重建 / 清空场景时 Qt 会发 selectionChanged, 那时列表里可能还留着已删的 item。"""
+        from PyQt6 import sip
+        return [it for it in self._all_wheel_items() if not sip.isdeleted(it) and it.scene() is self]
+
+    def is_wheel_part(self, item) -> bool:
+        """item (或它的父级) 是不是中心轮盘的一部分 (扇区 / 圆环 / 整盘拖动盘)。"""
+        parts = set(self._live_wheel_items())
+        if self._wheel_drag_disk is not None:
+            parts.add(self._wheel_drag_disk)
+        node = item
+        while node is not None:
+            if node in parts:
+                return True
+            node = node.parentItem()
+        return False
+
+    def wheel_rect(self):
+        """中心轮盘在 scene 里占的矩形; 没有轮盘 / 隐藏时返回 None。"""
+        from PyQt6.QtCore import QRectF
+        items = [it for it in self._live_wheel_items() if it.isVisible()]
+        if not items:
+            return None
+        rect = QRectF()
+        for it in items:
+            rect = rect.united(it.sceneBoundingRect())
+        return rect
+
+    def wheel_outline_path(self):
+        """整个轮盘的发光轮廓: 以圆心为中心、半径 = 最外圈实际画出来的外沿; 没有轮盘返回 None。"""
+        from PyQt6.QtCore import QPointF
+        from PyQt6.QtGui import QPainterPath
+        items = [it for it in self._live_wheel_items() if it.isVisible() and hasattr(it, '_v_outer')]
+        if not items:
+            return None
+        outer = max(items, key=lambda it: it._v_outer)
+        centre = QPointF(outer._cx, outer._cy) + outer.pos()
+        path = QPainterPath()
+        path.addEllipse(centre, outer._v_outer, outer._v_outer)
+        return path
+
+    def set_wheel_selected(self, on: bool):
+        on = bool(on) and self.wheel_rect() is not None
+        if on != self.wheel_selected:
+            self.wheel_selected = on
+            self.selectionChanged.emit()
+
     def _apply_wheel_position(self):
         """把 (_wheel_x,_wheel_y) 作为统一 pos 偏移施加到所有轮盘 item。"""
         for it in self._all_wheel_items():
@@ -623,10 +695,13 @@ class OverlayScene(QGraphicsScene):
 
     # ── 整盘拖动 (编辑模式; 轮盘 item 转发 scenePos) ──
 
-    def begin_wheel_drag(self, scene_pos):
+    def begin_wheel_drag(self, scene_pos, move_buttons=True):
+        """move_buttons: 轮盘选中时, 拖轮盘带着选中的按钮一起走 (拖按钮带轮盘时由 Qt 移按钮, 传 False)。"""
         self._wheel_drag_anchor = scene_pos
         self._wheel_drag_base = (self._wheel_x, self._wheel_y)
         self._wheel_dragged = False
+        self._wheel_group = ([(it, it.pos()) for it in self.button_items if it.isSelected()]
+                             if move_buttons and self.wheel_selected else [])
 
     def update_wheel_drag(self, scene_pos):
         if self._wheel_drag_anchor is None:
@@ -643,11 +718,18 @@ class OverlayScene(QGraphicsScene):
         self._wheel_dragged = True
         self._apply_wheel_position()
         self._update_wheel_controls()
+        if self._wheel_group:
+            from PyQt6.QtCore import QPointF
+            delta = QPointF(self._wheel_x - self._wheel_drag_base[0], self._wheel_y - self._wheel_drag_base[1])
+            for item, base in self._wheel_group:
+                item.setPos(base + delta)          # itemChange 照常吸附网格
+        self.selection_moved.emit()
 
     def end_wheel_drag(self):
         moved = self._wheel_dragged
         self._wheel_drag_anchor = None
         self._wheel_dragged = False
+        self._wheel_group = []
         if moved:
             self.save_config()
 
@@ -751,8 +833,18 @@ class OverlayScene(QGraphicsScene):
             else:
                 new_buttons.append(item.data.to_dict())
 
-        from core.profile_switch import save_switch_buttons
-        save_switch_buttons(shared_switches)
+        # 方案切换按钮: 定义共享 (合并写回, 本方案看不到的按钮不动), 位置大小存本方案
+        from core.profile_switch import GEOMETRY, load_switch_buttons, merge_save
+        if self.profile_name is None:
+            from core.profile_switch import save_switch_buttons
+            save_switch_buttons(shared_switches)        # 没有方案上下文 (旧调用 / 测试): 原样写
+        else:
+            merge_save(shared_switches)
+            alive = {b.get('switch_id') for b in load_switch_buttons()}
+            layouts = {sid: geo for sid, geo in (self._config.get('switch_layouts') or {}).items() if sid in alive}
+            for d in shared_switches:
+                layouts[d['switch_id']] = {k: d[k] for k in GEOMETRY}
+            self._config['switch_layouts'] = layouts
 
         self._config['buttons'] = new_buttons
         # 清除旧的 coord_format 标记（如果残留）
@@ -852,6 +944,7 @@ class OverlayScene(QGraphicsScene):
         from models.button_model import ButtonData
         return self.add_button(ButtonData(name=t('profile_switch.name'),
                                          btn_type='profile_switch',
+                                         home_profile=self.profile_name or '',
                                          w=self.grid_size, h=self.grid_size))
 
     def add_gp_button(self):
@@ -985,6 +1078,7 @@ class OverlayScene(QGraphicsScene):
         if new_data.btn_type == 'profile_switch':
             from uuid import uuid4
             new_data.switch_id = uuid4().hex
+            new_data.home_profile = self.profile_name or new_data.home_profile
         pos = self._find_empty_slot(new_data.w, new_data.h,
                                      start_x=new_data.x, start_y=new_data.y)
         if pos:
@@ -1113,6 +1207,26 @@ class OverlayScene(QGraphicsScene):
         # 更新中心环可见性
         self._update_ring_visibility()
         self._update_wheel_controls()
+
+        if settings.get('clear_actions'):
+            self.clear_wheel_actions()
+
+    def wheel_part_items(self) -> list:
+        """轮盘上所有可编辑的部分: 内 / 外八向扇区, 中心环 / 中二环 (整环或其分区)。"""
+        parts = list(self.wheel_items) + list(self.outer_wheel_items)
+        parts += [it for it in (self.ring_item, self.inner_ring_item) if it is not None]
+        parts += list(self.center_ring_sector_items) + list(self.inner_ring_sector_items)
+        return parts
+
+    def clear_wheel_actions(self):
+        """清空轮盘: 所有部分变成空白 (名称、动作清空, 延迟回默认; 轮盘样式不变), 立即保存。"""
+        from core.button_config import clear_all
+        parts = self.wheel_part_items()
+        for item in parts:
+            clear_all(item.data)
+            item.update()
+        self.save_config()
+        self.toast_requested.emit(t("toast.wheel_cleared"))
 
     def _update_ring_visibility(self):
         """更新中心环/中二环 (含切分模式下的扇区) 的可见性"""

@@ -62,7 +62,10 @@ def _get_key_categories():
             (t("key_cat.numbers"), [str(i) for i in range(10)]),
             (t("key_cat.fkeys"), [f"f{i}" for i in range(1, 13)]),
             (t("key_cat.arrows"), ["up", "down", "left", "right"]),
-            (t("key_cat.modifiers"), ["ctrl", "shift", "alt", "windows", "caps lock", "menu"]),
+            # 'shift'/'ctrl'/'alt'/'windows' 是左边那个; 有的游戏分左右, 右边单列
+            (t("key_cat.modifiers"), ["shift", "right shift", "ctrl", "right ctrl",
+                                      "alt", "right alt", "windows", "right windows",
+                                      "caps lock", "menu"]),
             (t("key_cat.functions"), ["space", "enter", "esc", "tab", "backspace"]),
             (t("key_cat.punctuation"), [",", ".", "/", ";", "'", "[", "]", "\\", "-", "=", "`"]),
             (t("key_cat.other"), ["home", "end", "pageup", "pagedown", "insert", "delete",
@@ -109,6 +112,7 @@ class TagInput(QWidget):
     """Tag 输入控件: 显示彩色标签，点击面板添加，BackSpace 删除。"""
 
     focusChanged = pyqtSignal(object)
+    changed = pyqtSignal()          # 标签增删 (用户在面板点键 / Backspace)
 
     def __init__(self, initial_value="", accent_color="#F59E0B", parent=None,
                  tag_text_color="#FFF"):
@@ -148,8 +152,9 @@ class TagInput(QWidget):
                 w.deleteLater()
 
         fn = get_font()
+        from core.key_names import display
         for tag_name in self.tags:
-            lbl = QLabel(tag_name)
+            lbl = QLabel(display(tag_name))          # 只改显示 (right shift → R-Shift), 存的还是原名
             lbl.setFont(_make_font(fn, 12, bold=True))
             lbl.setStyleSheet(f"""
                 QLabel {{
@@ -185,11 +190,13 @@ class TagInput(QWidget):
         if event.key() == Qt.Key.Key_Backspace and self.tags:
             self.tags.pop()
             self._build_tags()
+            self.changed.emit()
         event.accept()
 
     def add_tag(self, key_name: str):
         self.tags.append(key_name)
         self._build_tags()
+        self.changed.emit()
 
     def get_value(self) -> str:
         return "+".join(self.tags)
@@ -352,6 +359,7 @@ class ButtonEditorDialog(QDialog):
     saved = pyqtSignal(object)
     deleted = pyqtSignal(object)
     copied = pyqtSignal(object)
+    config_brush_requested = pyqtSignal(object)   # 复制配置 → 打开配置刷 (参数: 来源 item)
     macros_changed = pyqtSignal(list)     # (旧) 键盘宏列表变更, 保留兼容
     gp_macros_changed = pyqtSignal(list)  # (旧) 手柄宏列表变更, 保留兼容
     xmacros_changed = pyqtSignal(list)    # 统一混合宏池变更
@@ -371,6 +379,7 @@ class ButtonEditorDialog(QDialog):
         self._item = item
         self.data = item.data
         self._focus_widget = None  # 当前聚焦的输入控件
+        self._click_repeat_ui = {}  # field -> (连点开关, 间隔输入, 按住输入)
         self._is_wheel = not hasattr(self.data, 'btn_type')
         # 候选键位已统一: 所有按钮类型都给 [常规按键/鼠标/手柄按钮/宏] 全套, 不再按类型隔离
         self._is_gp = (not self._is_wheel
@@ -394,7 +403,7 @@ class ButtonEditorDialog(QDialog):
 
         self._init_ui()
         from views.ui_components import finish_dialog
-        finish_dialog(self, (1120, 820), actions=[self._moba_btn, t("editor.copy"), t("editor.delete"), t("editor.save")], columns=True, guidance=('① 点击左侧字段 → ② 在右侧添加动作（Backspace 删除）→ ③ 保存', '1 Select a field → 2 Add actions on the right (Backspace removes) → 3 Save'))
+        finish_dialog(self, (1120, 820), actions=[self._moba_btn, self._copy_btn, self._copy_config_btn, self._del_btn, self._save_btn], columns=True, guidance=('① 点击左侧字段 → ② 在右侧添加动作（Backspace 删除）→ ③ 保存', '1 Select a field → 2 Add actions on the right (Backspace removes) → 3 Save'))
         # 转换按钮两种文字宽度不同, 取较宽者避免切换后被截断
         fm = self._moba_btn.fontMetrics()
         self._moba_btn.setMinimumWidth(max([96] + [fm.horizontalAdvance(t(k)) + 32
@@ -530,12 +539,15 @@ class ButtonEditorDialog(QDialog):
             ('wheelup', t("editor.wheelup")),
             ('wheeldown', t("editor.wheeldown")),
         ]
+        from core.click_repeat import FIELDS as _REPEAT_FIELDS
         for i, (field, label) in enumerate(mouse_fields):
             if field == "wheelup":
                 reg_lay.addSpacing(16)
                 reg_lay.addWidget(section_heading("04  鼠标滚轮", "04  Mouse wheel"))
-            reg_lay.addLayout(self._build_field_row(
-                fn, field, label, getattr(self.data, field, ''), is_tag=True))
+            row = self._build_field_row(fn, field, label, getattr(self.data, field, ''), is_tag=True)
+            reg_lay.addLayout(row)
+            if field in _REPEAT_FIELDS:
+                reg_lay.addWidget(self._attach_click_repeat(fn, field, row))   # 连点开关 + 参数行
             if i < len(mouse_fields) - 1:
                 reg_lay.addSpacing(8)
 
@@ -813,6 +825,77 @@ class ButtonEditorDialog(QDialog):
 
         return row
 
+    # ── 连点: 每个鼠标点击字段行尾一个开关, 打开后下面展开「间隔 / 每次按住」 ──
+    def _attach_click_repeat(self, fn, field, row):
+        from core.click_repeat import DEFAULT_INTERVAL, DEFAULT_PRESS, normalize
+        from PyQt6.QtGui import QIntValidator
+        entry = normalize(getattr(self.data, 'click_repeat', {})).get(field)
+        accent = ACTION_COLORS.get(field, C_AMBER)
+        chip = QPushButton(t("editor.click_repeat"))
+        chip.setCheckable(True)
+        chip.setChecked(entry is not None)
+        chip.setFixedSize(68, 42)
+        chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        chip.setFont(_make_font(fn, 14))
+        chip.setToolTip(t("editor.click_repeat_tip"))
+        on_text = text_on_surface(accent, '#FFFFFF')
+        chip.setStyleSheet(f"""
+            QPushButton {{ background: {C_GRAY}; color: #CCC; border: none; border-radius: 6px; margin-left: 8px; }}
+            QPushButton:hover {{ background: {C_GRAY_H}; }}
+            QPushButton:checked {{ background: {accent}; color: {on_text}; }}
+        """)
+        row.addWidget(chip)
+
+        sub = QWidget()
+        sub.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(sub)
+        # 和输入框左边对齐: 色点 + 标签 (固定宽) + 10px 间距
+        indent = 10
+        for i in range(row.count()):
+            w = row.itemAt(i).widget()
+            if isinstance(w, TagInput):
+                break
+            if w is not None:
+                indent += max(w.maximumWidth() if w.maximumWidth() < 10000 else 0, w.sizeHint().width())
+        lay.setContentsMargins(indent, 6, 0, 0)
+        lay.setSpacing(6)
+
+        def number(value):
+            edit = QLineEdit(str(value))
+            edit.setValidator(QIntValidator(1, 9999, edit))
+            edit.setFixedSize(64, 32)
+            edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            edit.setFont(_make_font(fn, 13))
+            edit.setStyleSheet(f"QLineEdit {{ background: {C_INPUT_BG}; color: white; border: 2px solid #555;"
+                               f" border-radius: 6px; }} QLineEdit:focus {{ border-color: {accent}; }}")
+            return edit
+
+        def text(key):
+            lbl = QLabel(t(key))
+            lbl.setFont(_make_font(fn, 13))
+            lbl.setStyleSheet("color: #AAA; background: transparent;")
+            return lbl
+
+        interval = number(entry['interval'] if entry else DEFAULT_INTERVAL)
+        press = number(entry['press'] if entry else DEFAULT_PRESS)
+        for w in (text("editor.click_repeat_every"), interval, text("editor.click_repeat_ms_click"),
+                  text("editor.click_repeat_hold"), press, text("editor.click_repeat_ms")):
+            lay.addWidget(w)
+        lay.addStretch()
+        sub.setVisible(chip.isChecked())
+        chip.toggled.connect(sub.setVisible)
+        self._click_repeat_ui[field] = (chip, interval, press)
+        return sub
+
+    def _read_click_repeat(self) -> dict:
+        from core.click_repeat import DEFAULT_INTERVAL, DEFAULT_PRESS, normalize
+        raw = {}
+        for field, (chip, interval, press) in self._click_repeat_ui.items():
+            if chip.isChecked():
+                raw[field] = {'interval': int(interval.text() or DEFAULT_INTERVAL),
+                              'press': int(press.text() or DEFAULT_PRESS)}
+        return normalize(raw)
+
     def _build_delay_slider(self, fn, label_text, value, key,
                             step=10, max_val=1000, hint=None, unit="ms", min_val=0):
         """构建延迟滑块: 色点 + 标签 + Entry + ms + Slider (+ 可选 hint 说明)"""
@@ -1058,20 +1141,60 @@ class ButtonEditorDialog(QDialog):
         self._moba_btn.clicked.connect(self._toggle_moba_mode)
         col.addWidget(self._moba_btn)
 
-        # Row 1: Copy (全宽) — 始终显示
-        copy_btn = QPushButton(t("editor.copy"))
+        # 两个复制按钮并列: 复制按钮 (复制一个相同的按钮实例) / 复制配置 (打开配置刷)
+        # 轮盘的扇区和圆环不能复制出实例: 「复制按钮」置灰, 和置灰的「删除」一致
+        from core.button_config import is_brushable
+        r1 = QHBoxLayout()
+        r1.setSpacing(10)
+        copy_btn = QPushButton(t("editor.copy_button"))
         copy_btn.setFixedHeight(40)
-        copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         copy_btn.setFont(_make_font(fn, 18))
-        copy_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {C_GRAY}; color: #E0E0E0;
-                border: none; border-radius: 6px;
-            }}
-            QPushButton:hover {{ background: {C_GRAY_H}; }}
-        """)
-        copy_btn.clicked.connect(self._on_copy)
-        col.addWidget(copy_btn)
+        if self._is_wheel:
+            copy_btn.setEnabled(False)
+            copy_btn.setStyleSheet("""
+                QPushButton {
+                    background: #3A3A3A; color: #666666;
+                    border: none; border-radius: 6px;
+                }
+            """)
+        else:
+            copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            copy_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {C_GRAY}; color: #E0E0E0;
+                    border: none; border-radius: 6px;
+                }}
+                QPushButton:hover {{ background: {C_GRAY_H}; }}
+            """)
+            copy_btn.clicked.connect(self._on_copy)
+        r1.addWidget(copy_btn)
+        self._copy_btn = copy_btn
+
+        copy_cfg_btn = QPushButton(t("editor.copy_config"))
+        copy_cfg_btn.setFixedHeight(40)
+        copy_cfg_btn.setFont(_make_font(fn, 18))
+        if is_brushable(self.data):
+            copy_cfg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            copy_cfg_btn.setToolTip(t("editor.copy_config_tip"))
+            copy_cfg_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {C_GRAY}; color: #E0E0E0;
+                    border: none; border-radius: 6px;
+                }}
+                QPushButton:hover {{ background: {C_GRAY_H}; }}
+            """)
+            copy_cfg_btn.clicked.connect(self._on_copy_config)
+        else:
+            copy_cfg_btn.setEnabled(False)          # 防御: 字段不同的类型不参与配置刷 (见 core.button_config)
+            copy_cfg_btn.setStyleSheet("""
+                QPushButton {
+                    background: #3A3A3A; color: #666666;
+                    border: none; border-radius: 6px;
+                }
+            """)
+        r1.addWidget(copy_cfg_btn)
+        self._copy_config_btn = copy_cfg_btn
+        col.addLayout(r1)
 
         # Row 2: Delete | Save
         r2 = QHBoxLayout()
@@ -1101,6 +1224,7 @@ class ButtonEditorDialog(QDialog):
             """)
             del_btn.clicked.connect(self._on_delete)
         r2.addWidget(del_btn)
+        self._del_btn = del_btn
 
         save_btn = QPushButton(t("editor.save"))
         save_btn.setFixedHeight(40)
@@ -1115,6 +1239,7 @@ class ButtonEditorDialog(QDialog):
         """)
         save_btn.clicked.connect(self._on_save)
         r2.addWidget(save_btn)
+        self._save_btn = save_btn
 
         col.addLayout(r2)
         return col
@@ -1147,6 +1272,8 @@ class ButtonEditorDialog(QDialog):
         self.data.xbutton2 = _read_tag('xbutton2')
         self.data.wheelup = _read_tag('wheelup')
         self.data.wheeldown = _read_tag('wheeldown')
+        if hasattr(self.data, 'click_repeat'):
+            self.data.click_repeat = self._read_click_repeat()
 
         # 模式
         self.data.hover_mode = self._hover_mode
@@ -1229,8 +1356,15 @@ class ButtonEditorDialog(QDialog):
         self.accept()
 
     def _on_copy(self):
+        if self._is_wheel:          # 扇区 / 圆环不能复制出实例 (旧版会在画布上冒出一个普通按钮)
+            return
         self.copied.emit(self._item)
         self.accept()
+
+    def _on_copy_config(self):
+        """先保存当前改动并关掉编辑器, 再打开配置刷 (以这个按钮的配置为刷子)。"""
+        self._on_save()
+        self.config_brush_requested.emit(self._item)
 
     # ── 右栏 Tab 面板 ────────────────────────────────────────
 
@@ -1637,8 +1771,9 @@ class _FlowWidget(QWidget):
         self._buttons = []
         self.setStyleSheet("background: transparent;")
 
+        from core.key_names import display
         for key in keys:
-            btn = QPushButton(key, self)
+            btn = QPushButton(display(key), self)     # 显示短名, 点击仍传原键名
             btn.setFont(_make_font(fn, 14))
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1653,7 +1788,7 @@ class _FlowWidget(QWidget):
             btn.setFixedHeight(self.TAG_H)
             # 根据文字宽度设置按钮宽度
             fm = btn.fontMetrics()
-            text_w = fm.horizontalAdvance(key)
+            text_w = fm.horizontalAdvance(btn.text())
             btn.setFixedWidth(max(self.TAG_MIN_W, text_w + self.TAG_PAD_X * 2))
             btn.clicked.connect(lambda checked, k=key: self._on_click(k))
             self._buttons.append(btn)

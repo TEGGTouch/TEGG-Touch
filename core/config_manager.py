@@ -364,16 +364,36 @@ def _strip_pad_ids_on_disk():
 
 
 def _profile_bytes(path: str) -> bytes:
-    """A profile file's content for export, without device ids."""
+    """A profile file's content for export, without device ids, with the words of its voice phrases."""
     with open(path, 'rb') as f:
         raw = f.read()
     try:
         data = json.loads(raw.decode('utf-8-sig'))
     except ValueError:
         return raw
-    if not _strip_pad_ids(data):
+    changed = _strip_pad_ids(data) if isinstance(data, dict) else False
+    if isinstance(data, dict) and _add_voice_phrases(data):
+        changed = True
+    if not changed:
         return raw
     return (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+
+def _add_voice_phrases(data: dict) -> bool:
+    """Write voice2_phrases (the words of every mapped 语音V2 phrase, no recordings) into an exported
+    profile, so another computer knows what to re-record (core/voice_library.py)."""
+    from core import voice_library as vl
+    if not vl.bindings(data):
+        return False
+    try:
+        phrases = vl.phrase_texts(data)
+    except Exception:  # noqa: BLE001 - a broken voice library never blocks an export
+        logger.warning('导出方案: 读取语音库失败', exc_info=True)
+        return False
+    if not phrases or phrases == data.get(vl.PHRASES_KEY):
+        return False
+    data[vl.PHRASES_KEY] = phrases
+    return True
 
 
 def init_profiles():
@@ -447,6 +467,9 @@ def load_config_from_file(filepath: str) -> dict:
         'voice_mic_device': None,
         'voice_auto_start': True,
         'voice_chunk_size': None,   # None = 用引擎默认 VOICE_CHUNK_SIZE
+        'voice_mode': 'v1',         # 'v1' 语音 | 'v2' 语音V2（推荐）
+        'voice2_bindings': {},      # 语音V2: {语音库口令 id: {keys, action, ...}} (core/voice_library.py)
+        'voice2_phrases': {},       # 语音V2: {口令 id: {text, lang}} 映射到的口令文字 (换电脑后补录用, 不含录音)
         # 运行时界面状态 (per-profile, 进运行模式时恢复)
         'bubble_x': None,
         'bubble_y': None,
@@ -479,6 +502,8 @@ def load_config_from_file(filepath: str) -> dict:
         'ball_styles': None,
         'cursor_shape': None,   # None=回退全局; 'arrow'|'ball'
         'button_colors': None,  # {keyboard/gamepad/center_band/profile_switch: 基色}; None=默认
+        # 方案切换按钮在本方案的位置大小 {switch_id: {x, y, w, h}}; 按钮定义在 settings/profile_switches.json
+        'switch_layouts': {},
     }
     if not os.path.exists(filepath):
         return result
@@ -567,6 +592,11 @@ def load_config_from_file(filepath: str) -> dict:
         result['voice_mic_device'] = data.get('voice_mic_device', None)
         result['voice_auto_start'] = data.get('voice_auto_start', True)
         result['voice_chunk_size'] = data.get('voice_chunk_size', None)
+        result['voice_mode'] = 'v2' if data.get('voice_mode') == 'v2' else 'v1'
+        raw_v2 = data.get('voice2_bindings', {})
+        result['voice2_bindings'] = raw_v2 if isinstance(raw_v2, dict) else {}
+        raw_ph = data.get('voice2_phrases', {})
+        result['voice2_phrases'] = raw_ph if isinstance(raw_ph, dict) else {}
         # 运行时界面状态
         result['bubble_x'] = data.get('bubble_x', None)
         result['bubble_y'] = data.get('bubble_y', None)
@@ -625,6 +655,9 @@ def load_config_from_file(filepath: str) -> dict:
         raw_bc = data.get('button_colors')
         if isinstance(raw_bc, dict):
             result['button_colors'] = raw_bc
+        raw_sl = data.get('switch_layouts')
+        if isinstance(raw_sl, dict):
+            result['switch_layouts'] = {k: v for k, v in raw_sl.items() if isinstance(v, dict)}
         # 宏池统一迁移: macros/gp_macros → xmacros (含按钮/轮盘绑定改写)
         _migrate_to_xmacros(result)
         logger.info(f"配置加载成功: {filepath}")
@@ -670,6 +703,9 @@ def save_config_to_file(filepath: str, *, geometry, transparency, buttons,
                          voice_mic_device=None,
                          voice_auto_start=None,
                          voice_chunk_size=None,
+                         voice_mode=None,
+                         voice2_bindings=None,
+                         voice2_phrases=None,
                          bubble_x=None,
                          bubble_y=None,
                          bubble_collapsed=False,
@@ -691,7 +727,8 @@ def save_config_to_file(filepath: str, *, geometry, transparency, buttons,
                          cursor_styles=None,
                          ball_styles=None,
                          cursor_shape=None,
-                         button_colors=None) -> bool:
+                         button_colors=None,
+                         switch_layouts=None) -> bool:
     """保存配置到指定文件。"""
     # Bug 5 fix: geometry 为 None 时使用当前屏幕尺寸作为 fallback
     if geometry is None:
@@ -793,6 +830,12 @@ def save_config_to_file(filepath: str, *, geometry, transparency, buttons,
         data['voice_auto_start'] = voice_auto_start
     if voice_chunk_size is not None:
         data['voice_chunk_size'] = voice_chunk_size
+    if voice_mode in ('v1', 'v2'):
+        data['voice_mode'] = voice_mode
+    if isinstance(voice2_bindings, dict):
+        data['voice2_bindings'] = voice2_bindings
+    if isinstance(voice2_phrases, dict) and voice2_phrases:
+        data['voice2_phrases'] = voice2_phrases
 
     # 自定义宏: 统一池 xmacros + 兼容旧双池 (迁移后旧池为空)
     if macros is not None:
@@ -842,6 +885,8 @@ def save_config_to_file(filepath: str, *, geometry, transparency, buttons,
         data['cursor_shape'] = cursor_shape
     if isinstance(button_colors, dict):
         data['button_colors'] = button_colors
+    if isinstance(switch_layouts, dict):
+        data['switch_layouts'] = switch_layouts
 
     try:
         _atomic_write_json(filepath, data)
@@ -1012,6 +1057,12 @@ def rename_profile(old_name: str, new_name: str) -> bool:
     if index.get("active") == old_name:
         index["active"] = new_name
     _save_index(index)
+    # 方案切换按钮里的目标方案 / 放置方案跟着改名, 否则切换会找不到目标
+    try:
+        from core.profile_switch import rename_profile_refs
+        rename_profile_refs(old_name, new_name)
+    except Exception as e:
+        logger.error(f"更新方案切换按钮的方案名失败: {e}")
     return True
 
 
@@ -1051,6 +1102,7 @@ def export_profile(name: str, dest_path: str) -> bool:
         gestures = _used_custom_gestures(data)
         if gestures:
             data[CAMERA_GESTURES_KEY] = gestures
+        _add_voice_phrases(data)        # 语音V2 口令文字 (录音不带: 语音库单独导出)
         _atomic_write_json(dest_path, data)
         logger.info(f"方案导出成功: {name} -> {dest_path}（自定义手势 {sum(len(v) for v in gestures.values())} 个）")
         return True
@@ -1078,6 +1130,27 @@ def _merge_custom_gestures(carried) -> int:
     if added:
         camera_profile.save_library(lib)
     return added
+
+
+def _resolve_voice_phrases(data: dict) -> int:
+    """Imported profile: 语音V2 mappings whose phrase is here under another id (same text + language)
+    are pointed at this computer's phrase; the rest stay 待补录 (see pending_voice_phrases)."""
+    from core import voice_library as vl
+    try:
+        return vl.resolve(data)
+    except Exception:  # noqa: BLE001 - a broken voice library never blocks an import
+        logger.warning('导入方案: 匹配语音口令失败', exc_info=True)
+        return 0
+
+
+def pending_voice_phrases(name: str) -> list:
+    """语音V2 phrases this profile maps that have no recordings on this computer (待补录)."""
+    from core import voice_library as vl
+    try:
+        return vl.pending(load_profile(name))
+    except Exception:  # noqa: BLE001
+        logger.warning('读取待补录口令失败', exc_info=True)
+        return []
 
 
 def import_profile(src_path: str) -> str | None:
@@ -1116,6 +1189,7 @@ def import_profile(src_path: str) -> str | None:
     try:
         carried = data.pop(CAMERA_GESTURES_KEY, None)
         _strip_pad_ids(data)            # someone else's controller ids never land on this PC
+        _resolve_voice_phrases(data)
         _atomic_write_json(dest, data)
         if carried:
             logger.info('导入方案带来的自定义手势: 新增 %d 个', _merge_custom_gestures(carried))
@@ -1174,7 +1248,7 @@ def load_hotkeys() -> dict:
         if 'gamepad_install_seen' in data:
             result['gamepad_install_seen'] = data['gamepad_install_seen']
         # 编辑工具栏上次选择的输入形态标签 (全局)
-        if data.get('toolbar_input_tab') in ('mouse', 'keyboard', 'gamepad', 'camera'):
+        if data.get('toolbar_input_tab') in ('mouse', 'voice', 'keyboard', 'gamepad', 'camera'):
             result['toolbar_input_tab'] = data['toolbar_input_tab']
         # 保留 wheel_style (方向盘样式: variant + color, 全局)
         if 'wheel_style' in data:
@@ -1221,7 +1295,8 @@ PACK_MAX_BYTES = 200 * 1024 * 1024
 
 
 def export_all(dest_zip: str) -> int:
-    """把 profiles/ 下所有方案和 PACK_SETTINGS 打成一个 zip; 返回打包的方案数。"""
+    """把 profiles/ 下所有方案、PACK_SETTINGS 和语音V2 语音库 (口令 + 录音, 不含环境音/麦克风)
+    打成一个 zip; 返回打包的方案数。"""
     import json as _json
     import time as _time
     import zipfile
@@ -1241,16 +1316,28 @@ def export_all(dest_zip: str) -> int:
             path = os.path.join(settings_dir, name)
             if os.path.isfile(path):
                 zf.write(path, f'settings/{name}')
+        voice = _pack_voice_library(zf)
         zf.writestr('teggtouch-pack.json', _json.dumps({
             'format': PACK_FORMAT, 'app': APP_VERSION,
-            'created': _time.strftime('%Y-%m-%d %H:%M:%S'), 'profiles': profiles}, ensure_ascii=False, indent=2))
+            'created': _time.strftime('%Y-%m-%d %H:%M:%S'), 'profiles': profiles, 'voice_phrases': voice},
+            ensure_ascii=False, indent=2))
     os.replace(tmp, dest_zip)
-    logger.info('打包全部配置: %d 个方案 → %s', profiles, dest_zip)
+    logger.info('打包全部配置: %d 个方案, %d 句语音口令 → %s', profiles, voice, dest_zip)
     return profiles
 
 
+def _pack_voice_library(zf) -> int:
+    from core import voice_library as vl
+    try:
+        return vl.write_into(zf, 'settings/')
+    except Exception:  # noqa: BLE001 - a broken voice library never blocks the pack
+        logger.warning('打包全部配置: 语音库打包失败', exc_info=True)
+        return 0
+
+
 def read_pack(src_zip: str) -> dict:
-    """Check a pack made by export_all: {'profiles': [names], 'settings': [names], 'app': version}.
+    """Check a pack made by export_all: {'profiles': [names], 'settings': [names], 'app': version,
+    'voice_phrases': n}.
     Raises ValueError with a readable reason. Only the known files are looked at (no other paths)."""
     import json as _json
     import zipfile
@@ -1271,13 +1358,19 @@ def read_pack(src_zip: str) -> dict:
                           if n.startswith('profiles/') and n.endswith('.json') and n.count('/') == 1
                           and not n[len('profiles/'):].startswith('_') and '..' not in n and '\\' not in n)
         settings = [s for s in PACK_SETTINGS if f'settings/{s}' in names]
-    return {'profiles': profiles, 'settings': settings, 'app': meta.get('app', '')}
+        from core import voice_library as vl
+        try:
+            voice = len(vl.read_zip(zf, 'settings/'))
+        except ValueError:
+            voice = 0
+    return {'profiles': profiles, 'settings': settings, 'app': meta.get('app', ''), 'voice_phrases': voice}
 
 
 def import_all(src_zip: str) -> dict:
     """导入配置包: back up the current settings first (settings/backups/), then write the pack's
     profiles (same names are replaced, other local profiles stay, new ones join the list) and its
-    global settings. Returns {'profiles': n, 'settings': [...], 'backup': path}."""
+    global settings. The voice library is merged (phrases already here stay), before the profiles so
+    their mappings find it. Returns {'profiles': n, 'settings': [...], 'voice': {...}, 'backup': path}."""
     import json as _json
     import time as _time
     import zipfile
@@ -1291,12 +1384,20 @@ def import_all(src_zip: str) -> dict:
     names = list(index.get('profiles', []))
     imported = 0
     with zipfile.ZipFile(src_zip) as zf:
+        voice = {'added': 0, 'kept': 0, 'bad': 0}
+        if info.get('voice_phrases'):
+            from core import voice_library as vl
+            try:
+                voice = vl.merge_from(zf, 'settings/')
+            except Exception:  # noqa: BLE001
+                logger.warning('导入配置包: 语音库导入失败', exc_info=True)
         for name in info['profiles']:
             data = _json.loads(zf.read(f'profiles/{name}.json').decode('utf-8'))
             if not isinstance(data, dict) or 'buttons' not in data:
                 logger.warning('导入配置包: 跳过无效方案 %s', name)
                 continue
             _strip_pad_ids(data)
+            _resolve_voice_phrases(data)
             _atomic_write_json(_profile_path(name), data)
             if name not in names:
                 names.append(name)
@@ -1312,4 +1413,4 @@ def import_all(src_zip: str) -> dict:
         index['active'] = names[0]
     _save_index(index)
     logger.info('导入配置包: %d 个方案, 设置 %s, 之前的配置备份在 %s', imported, info['settings'], backup)
-    return {'profiles': imported, 'settings': info['settings'], 'backup': backup}
+    return {'profiles': imported, 'settings': info['settings'], 'voice': voice, 'backup': backup}

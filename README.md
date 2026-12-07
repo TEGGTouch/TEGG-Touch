@@ -20,13 +20,13 @@
 
 ## 🥮 简介 | Introduction
 
-**TEGG Touch 蛋挞** 是一款专为 PC 环境设计的无障碍辅助软件，永久免费、完全开源。
+**TEGG Touch 蛋挞** 是一款专为 PC 环境设计的无障碍辅助软件，永久免费；主程序开源，语音V2 识别模块为免费使用的闭源组件。
 
 在 PC 游戏中，传统的操作方式通常需要左手控制键盘（WASD 移动、快捷键释放技能），右手控制鼠标（视角转动、瞄准射击）——这意味着双手缺一不可。对于单手用户、手部受伤或存在肢体障碍的玩家来说，这道门槛将他们拒之门外。
 
 **蛋挞的解决思路很简单：只用鼠标，替代一切。**
 
-**TEGG Touch** is a free, open-source **PC gaming accessibility tool**. Traditional PC games require both hands — keyboard for movement and skills, mouse for aiming and camera. This makes many games inaccessible to one-handed users or players with limited hand mobility.
+**TEGG Touch** is a free **PC gaming accessibility tool**. The main app is open source; the Voice V2 recognition module is a free, closed-source component. Traditional PC games require both hands — keyboard for movement and skills, mouse for aiming and camera. This makes many games inaccessible to one-handed users or players with limited hand mobility.
 
 **TEGG Touch's solution is simple: replace everything with just a mouse.**
 
@@ -200,6 +200,9 @@ TEGGTouch-PyQt6/
 本项目采用 [**CC BY-NC 4.0**](https://creativecommons.org/licenses/by-nc/4.0/) 协议。
 
 This project is licensed under [**CC BY-NC 4.0**](https://creativecommons.org/licenses/by-nc/4.0/).
+
+语音V2 识别模块（下载的「语音V2 模组」）不在本协议范围内：它是作者自研的闭源组件，授权蛋挞免费使用，不得单独拆出使用或二次分发；其中用到的开源模型和库的许可见组件内 `licenses/` 目录。
+The Voice V2 recognition module (the downloadable "Voice V2 module") is not covered by this licence: it is the author's own closed-source component, licensed to TEGG Touch for free use; it may not be extracted, used separately or redistributed. Licences of the open-source models and libraries it uses are in its `licenses/` folder.
 
 - ✅ 自由使用、复制、修改、分发 / Free to use, copy, modify, distribute
 - ✅ 需注明原作者及出处 / Attribution required

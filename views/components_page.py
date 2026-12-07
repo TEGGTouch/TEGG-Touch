@@ -30,6 +30,15 @@ from views.ui_components import AMBER_BG, RECESSED_BG, ui_text
 
 log = logging.getLogger(__name__)
 
+STAGED_SAY = ('组件正在使用，新版已下载好。点「立即重启」完成更新（会先保存当前设置）。',
+              'The component is in use; the new version is downloaded. Press Restart Now to finish the update.')
+
+
+def addons_staged(addon_id):
+    from core import addons
+    return addons.staged_version(addon_id)
+
+
 STATE_CHIP = {
     'installed': (('已安装', 'Installed'), '#4ADE80'),
     'missing': (('未安装', 'Not installed'), '#9CA3AF'),
@@ -224,12 +233,19 @@ class ComponentsPage(QWidget):
         self._cam = _Card(ui_text('摄像头辅助识别组件', 'Camera Assist recognition component'),
                           ui_text('摄像头辅助要用（MediaPipe 和手势模型）。识别全部在本机完成，不联网。',
                                   'Used by Camera Assist (MediaPipe and the hand model). Runs entirely on this computer.'), fn)
+        self._voice = _Card(ui_text('语音V2 模组（含中文）', 'Voice V2 module (with Chinese)'),
+                            ui_text('「语音V2（推荐）」要用（运行库和中文识别模型）。识别全部在本机完成，游戏中的声音不上传。',
+                                    'Used by Voice V2 (runtime and Chinese speech model). Runs entirely on this computer.'), fn)
+        self._voice_en = _Card(ui_text('语音V2 英文包', 'Voice V2 English pack'),
+                               ui_text('语音V2 的录音语言选英文时要用（SenseVoice 英文识别模型），需要先装语音V2 模组。',
+                                       'Used when Voice V2 records in English (SenseVoice); needs the Voice V2 module.'), fn)
         self._skill = _Card(ui_text('AI 技能：蛋挞配置助手', 'AI skill: TEGG Touch setup'),
                             ui_text('教你的 AI 怎么用好蛋挞的 MCP 工具，和「AI 接入」里装给 AI 软件的是同一份。'
                                     '更新后，已经装进 AI 软件的会一起更新。',
                                     'Teaches your AI to use the TEGG Touch MCP tools well; the same copy AI connection installs. '
                                     'Updating also refreshes the copies already installed in your AI apps.'), fn)
-        for card in (self._app, self._drivers['vigem'], self._drivers['hidhide'], self._cam, self._skill):
+        for card in (self._app, self._drivers['vigem'], self._drivers['hidhide'], self._cam, self._voice,
+                     self._voice_en, self._skill):
             lay.addWidget(card)
         lay.addStretch()
         self.refresh()
@@ -260,6 +276,8 @@ class ComponentsPage(QWidget):
         self._refresh_app()
         self._refresh_pad()
         self._refresh_cam()
+        self._refresh_voice()
+        self._refresh_addon(self._voice_en, components.VOICE_EN)
         self._refresh_skill()
 
     def check_now(self):
@@ -270,7 +288,7 @@ class ComponentsPage(QWidget):
             gamepad_install.invalidate_status_cache()
         except Exception:
             log.debug('driver cache reset failed', exc_info=True)
-        for card in (self._app, self._cam, self._skill, *self._drivers.values()):
+        for card in (self._app, self._cam, self._voice, self._voice_en, self._skill, *self._drivers.values()):
             if card not in self._busy:
                 card.say('')
         self.check_latest()
@@ -292,6 +310,20 @@ class ComponentsPage(QWidget):
             else:
                 self._latest[components.VIDEO_ASSIST] = result
             self.refresh()
+        def voice_done(result, error):
+            if error:
+                self._latest[components.VOICE_MODEL] = 'none' if '404' in error else '?'
+            else:
+                self._latest[components.VOICE_MODEL] = result
+            self.refresh()
+
+        def voice_en_done(result, error):
+            if error:
+                self._latest[components.VOICE_EN] = 'none' if '404' in error else '?'
+            else:
+                self._latest[components.VOICE_EN] = result
+            self.refresh()
+
         def skill_done(result, error):
             if error:
                 self._latest[components.SKILL] = 'none' if '404' in error else '?'   # 404: 还没有发布过
@@ -301,7 +333,11 @@ class ComponentsPage(QWidget):
         self._latest.pop(components.APP, None)
         self._latest.pop(components.VIDEO_ASSIST, None)
         self._latest.pop(components.SKILL, None)
+        self._latest.pop(components.VOICE_MODEL, None)
+        self._latest.pop(components.VOICE_EN, None)
         self._run(self._app, lambda _p: fetch_latest(), app_done)
+        self._run(self._voice, lambda _p: components.latest_addon_version(components.VOICE_MODEL), voice_done)
+        self._run(self._voice_en, lambda _p: components.latest_addon_version(components.VOICE_EN), voice_en_done)
         self._run(self._cam, lambda _p: components.latest_addon_version(), addon_done)
         self._run(self._skill, lambda _p: components.latest_skill_version(), skill_done)
         self.refresh()
@@ -354,9 +390,14 @@ class ComponentsPage(QWidget):
             card.set_buttons(buttons)
 
     def _refresh_cam(self):
-        latest = self._latest.get(components.VIDEO_ASSIST)
-        info = components.addon_info(latest if latest not in (None, '?', 'none') else None)
-        card = self._cam
+        self._refresh_addon(self._cam, components.VIDEO_ASSIST)
+
+    def _refresh_voice(self):
+        self._refresh_addon(self._voice, components.VOICE_MODEL)
+
+    def _refresh_addon(self, card, addon_id):
+        latest = self._latest.get(addon_id)
+        info = components.addon_info(latest if latest not in (None, '?', 'none') else None, addon_id)
         if info['installed']:
             line = ui_text(f'已装 {info["installed"]}', f'Installed {info["installed"]}')
             if info['dev']:
@@ -369,20 +410,29 @@ class ComponentsPage(QWidget):
             line += ui_text(' · 暂时查不到最新版本', ' · could not check the server')
         elif latest:
             line += ui_text(f' · 最新 {latest}', f' · latest {latest}')
+        staged = addons_staged(addon_id)
+        if staged:
+            line += ui_text(f' · 新版 {staged} 已下载，重启蛋挞后生效', f' · {staged} downloaded, applies after a restart')
         card.version.setText(line)
         state = info['state'] if latest is not None or info['state'] == 'missing' else 'checking'
-        card.set_state(state)
+        card.set_state('reboot' if staged else state)
         if card in self._busy:
             return
+        if staged:                                      # nothing to guess: one button finishes the update
+            card.set_buttons([(ui_text('立即重启', 'Restart Now'), lambda _=False: self._restart_now(), True)])
+            card.set_link('', None)
+            return
         buttons = []
+        install = lambda _=False, a=addon_id: self._addon_install(a)          # noqa: E731
         if info['state'] == 'missing' and latest != 'none':
-            buttons.append((ui_text('下载安装', 'Download'), self._cam_install, True))
+            buttons.append((ui_text('下载安装', 'Download'), install, True))
         elif info['state'] == 'update':
-            buttons.append((ui_text('更新', 'Update'), self._cam_install, True))
+            buttons.append((ui_text('更新', 'Update'), install, True))
         if info['installed'] and not info['dev']:
-            buttons.append((ui_text('卸载', 'Uninstall'), self._cam_uninstall, False))
+            buttons.append((ui_text('卸载', 'Uninstall'), lambda _=False, a=addon_id: self._addon_uninstall(a), False))
         card.set_buttons(buttons)
-        card.set_link(ui_text('没有网络？从文件安装', 'Offline? Install from a file'), self._cam_from_file)
+        card.set_link(ui_text('没有网络？从文件安装', 'Offline? Install from a file'),
+                      lambda _=False, a=addon_id: self._addon_from_file(a))
 
     def _refresh_skill(self):
         latest = self._latest.get(components.SKILL)
@@ -444,6 +494,7 @@ class ComponentsPage(QWidget):
         import tempfile
         from core import telemetry
         from core.update_installer import UpdateError, apply_update, begin_update, download_release, end_update
+        from core.update_manifest import package_name
         release = self._release
         if release is None:
             self.check_now()
@@ -467,7 +518,7 @@ class ComponentsPage(QWidget):
 
         def work(report):
             folder = tempfile.mkdtemp(prefix='teggtouch-update-')
-            return download_release(release, os.path.join(folder, f'TEGGTouch_v{release.version}.zip'),
+            return download_release(release, os.path.join(folder, package_name(release.version)),
                                     lambda done_bytes, total: report('download', done_bytes, total))
 
         def done(zip_path, error):
@@ -540,13 +591,21 @@ class ComponentsPage(QWidget):
         webbrowser.open('ms-settings:appsfeatures')
 
     # ── camera add-on ──
+    def _addon_card(self, addon_id):
+        return {components.VOICE_MODEL: self._voice, components.VOICE_EN: self._voice_en}.get(addon_id, self._cam)
+
+    def _notify_owner(self):
+        owner = self.host.parent()
+        for name in ('_refresh_camera_assist_state', '_refresh_voice_state'):
+            if owner is not None and hasattr(owner, name):
+                getattr(owner, name)()
+
     def _cam_install(self, archive=None):
+        self._addon_install(components.VIDEO_ASSIST, archive)
+
+    def _addon_install(self, addon_id, archive=None):
         from core import addons
-        card = self._cam
-        if addons.is_loaded(components.VIDEO_ASSIST) and addons.status(components.VIDEO_ASSIST) == 'ready':
-            card.say(ui_text('组件正在使用中。请关闭摄像头设置、退出运行模式后重启蛋挞，再来更新。',
-                             'The component is in use; restart TEGG Touch, then update.'), error=True)
-            return
+        card = self._addon_card(addon_id)
         self._busy.add(card)
         card.set_buttons([])
         card.progress.setRange(0, 0)
@@ -565,38 +624,53 @@ class ComponentsPage(QWidget):
 
         def work(report):
             if archive:
-                addons.install_archive(components.VIDEO_ASSIST, archive)
+                addons.install_archive(addon_id, archive)
                 return None
-            return addons.install(components.VIDEO_ASSIST, progress=report)
+            return addons.install(addon_id, progress=report)
 
         def done(result, error):
             self._busy.discard(card)
             if error:
                 from views.camera_addon_dialog import _error_text
                 card.say(_error_text(error), error=True)
+            elif addons.staged_version(addon_id):
+                card.say(ui_text(*STAGED_SAY))                  # in use: swapped in at the next start
             else:
                 card.say(ui_text('已安装。', 'Installed.'))
             self.refresh()
-            owner = self.host.parent()
-            if owner is not None and hasattr(owner, '_refresh_camera_assist_state'):
-                owner._refresh_camera_assist_state()
+            self._notify_owner()
         self._run(card, work, done, progress)
 
+    def _restart_now(self):
+        """「立即重启」: the settings window's restart (same as after a language change; saves first)."""
+        signal = getattr(self.host, 'restart_requested', None)
+        if signal is not None:
+            signal.emit()
+            return
+        owner = self.host.parent()
+        if owner is not None and hasattr(owner, '_restart_app'):
+            owner._restart_app()
+
     def _cam_from_file(self):
+        self._addon_from_file(components.VIDEO_ASSIST)
+
+    def _addon_from_file(self, addon_id):
         path, _ = QFileDialog.getOpenFileName(self, ui_text('选择组件压缩包', 'Choose the component zip'), '', 'Zip (*.zip)')
         if path:
-            self._cam_install(path)
+            self._addon_install(addon_id, path)
 
     def _cam_uninstall(self):
+        self._addon_uninstall(components.VIDEO_ASSIST)
+
+    def _addon_uninstall(self, addon_id):
         from core import addons
+        card = self._addon_card(addon_id)
         try:
-            result = addons.uninstall(components.VIDEO_ASSIST)
+            result = addons.uninstall(addon_id)
         except OSError as e:
-            self._cam.say(ui_text(f'卸载失败：{e}', f'Could not remove: {e}'), error=True)
+            card.say(ui_text(f'卸载失败：{e}', f'Could not remove: {e}'), error=True)
             return
-        self._cam.say({'pending': ui_text('组件正在使用，下次启动蛋挞时删除。', 'In use; it will be removed next time TEGG Touch starts.'),
-                       'removed': ui_text('已卸载。', 'Removed.')}.get(result, ''))
+        card.say({'pending': ui_text('组件正在使用，下次启动蛋挞时删除。', 'In use; it will be removed next time TEGG Touch starts.'),
+                  'removed': ui_text('已卸载。', 'Removed.')}.get(result, ''))
         self.refresh()
-        owner = self.host.parent()
-        if owner is not None and hasattr(owner, '_refresh_camera_assist_state'):
-            owner._refresh_camera_assist_state()
+        self._notify_owner()

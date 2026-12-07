@@ -513,8 +513,23 @@ class ProfileSwitchDialog(QDialog):
         self.accept()
 
     def _delete(self):
+        if not self._confirm_delete():
+            return
         self.deleted.emit(self._item)
         self.accept()
+
+    def _confirm_delete(self) -> bool:
+        """方案切换按钮是共享的: 删除 = 所有方案里都没了, 先说清楚。"""
+        from core.profile_switch import destinations
+        from views.profile_manager_dialog import _StyledConfirmDialog
+        data = self._item.data
+        places = list(dict.fromkeys(
+            ([data.home_profile] if data.home_profile else []) + sorted(destinations(data.to_dict()))))
+        message = t("profile_switch.delete_confirm_msg", name=data.name or t("profile_switch.name"),
+                    profiles='、'.join(places) or t("profile_switch.delete_confirm_all"))
+        dialog = _StyledConfirmDialog(t("profile_switch.delete_confirm_title"), message,
+                                      parent=self, accent_color="#B91C1C")
+        return dialog.exec() == QDialog.DialogCode.Accepted
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

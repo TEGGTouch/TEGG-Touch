@@ -48,13 +48,24 @@ class KeyboardOverviewTests(unittest.TestCase):
         self.assertIn('已停用', self.keys['x'].toolTip())
         self.assertIn('快捷键冲突', self.keys['f3'].toolTip())
         self.assertIn('锁定', self.keys['num 5'].toolTip())
-        self.assertFalse(self.dialog._banner.isVisible())
+        self.assertTrue(self.dialog._enable.isChecked())
 
-    def test_global_switch_off_shows_banner_and_dims_all(self):
+    def test_global_switch_off_unticks_the_footer_toggle_and_dims_all(self):
         self.dialog.set_remaps(REMAPS, False, set())
-        self.assertTrue(self.dialog._banner.isVisible())
+        self.assertFalse(self.dialog._enable.isChecked())
         self.assertFalse(self.keys['w'].property('active'))
         self.assertIn('已关闭', self.keys['w'].toolTip())
+
+    def test_footer_toggle_sits_beside_the_button_and_emits(self):
+        footer = self.dialog._ui_footer.layout()
+        self.assertLess(footer.indexOf(self.dialog._enable), footer.indexOf(self.dialog._remap_btn))
+        spy = QSignalSpy(self.dialog.enabled_changed)
+        self.dialog._enable.mousePressEvent(None)
+        self.assertEqual([list(a) for a in spy], [[False]])
+        self.assertFalse(self.keys['w'].property('active'))
+        self.dialog._enable.mousePressEvent(None)
+        self.assertEqual([list(a) for a in spy], [[False], [True]])
+        self.assertTrue(self.keys['w'].property('active'))
 
     def test_clicking_a_key_and_opening_remap_emit(self):
         clicked = QSignalSpy(self.dialog.key_clicked)

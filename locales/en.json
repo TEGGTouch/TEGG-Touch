@@ -23,7 +23,10 @@
       "entry_tip": "Add a button to switch profiles while running",
       "name": "Quick Switch",
       "title": "Quick Switch Settings",
-      "shared_hint": "Shared across profiles. This button stays after switching.",
+      "shared_hint": "Shared by its destination profiles: name and triggers change everywhere at once; position and size are saved per profile.",
+      "delete_confirm_title": "Delete this switch button?",
+      "delete_confirm_msg": "“{name}” is shared: deleting it removes it from every profile (now in: {profiles}). This cannot be undone.",
+      "delete_confirm_all": "all profiles",
       "hover_hint": "Hover fires once. Leave and re-enter to fire again.",
       "fixed": "Fixed profile",
       "cycle": "Cycle profiles",
@@ -274,6 +277,15 @@
     "delete": "Delete",
     "save": "Save",
     "copy": "Copy Button",
+    "copy_button": "Copy Button",
+    "copy_config": "Copy Settings",
+    "copy_config_tip": "Paint this button's name and actions onto other buttons, like a format painter",
+    "click_repeat": "Repeat",
+    "click_repeat_tip": "On: while you hold this mouse button the action clicks again and again at the interval. Off: holding keeps it held.",
+    "click_repeat_every": "Every",
+    "click_repeat_ms_click": "ms ·",
+    "click_repeat_hold": "hold each for",
+    "click_repeat_ms": "ms",
     "tip": "Click a key on the right to add | Name field is editable | Backspace to delete",
     "center_band_title": "⊕ Center Band",
     "center_band_desc": "Mouse instantly re-centers when touching this band",
@@ -348,7 +360,8 @@
     "gp_button_created": "✓ Gamepad button created",
     "gp_stick_created": "✓ Joystick created",
     "gp_wheel_created": "✓ Steering wheel created",
-    "copy_success": "✓ Copy success"
+    "copy_success": "✓ Copy success",
+    "wheel_cleared": "✓ Wheel cleared"
   },
   "canvas": {
     "center_band_label": "⊕\nCenter Band",
@@ -388,6 +401,9 @@
     "cancel": "Cancel",
     "reset_sectors": "Reset 8-Way Keys",
     "reset_sectors_dual": "Reset All 8-Way Keys",
+    "clear_wheel": "Clear Wheel",
+    "clear_confirm_title": "Clear the wheel?",
+    "clear_confirm_msg": "Every direction and ring on the wheel (inner and outer 8 directions, centre and middle rings) will be emptied: names, hover / click / scroll / side-button actions and timing. The wheel style stays. This cannot be undone.",
     "ring_mode_whole": "Whole",
     "ring_mode_half_h": "Top/Bottom",
     "ring_mode_half_v": "Left/Right",
@@ -470,6 +486,20 @@
     "eight_way": "8-way lock (for legacy RPG games)",
     "section_params": "Stick Parameters",
     "section_mouse": "Mouse Buttons (extra triggers while stick is active)",
+    "section_activation": "Activation · when the stick starts working",
+    "activation_hint": "This only decides when the stick starts working; what it presses after that is set under “Output once active”.",
+    "activation_hover": "On hover",
+    "activation_hold": "Hold a key",
+    "activation_hover_desc": "Starts as soon as the mouse enters the circle; the cursor jumps to the centre.",
+    "activation_hold_desc": "Works only while you hold the key below inside the circle and drag; stops the moment you let go. Moving the mouse in the circle without holding does nothing. The centre is fixed: where you press is the direction.",
+    "activation_keys": "Hold key",
+    "activation_keys_hint": "Click this field, then pick on the right: a keyboard key or the left / right / middle / side mouse button. All keys of a combination must be held. Keyboard keys still reach the game; mouse buttons are recommended.",
+    "activation_only_holdable": "Only keys you can hold: keyboard keys or the left / right / middle / side mouse button.",
+    "confine_cursor": "Keep the cursor in the circle while held",
+    "confine_cursor_hint": "Dragging past the edge stops the cursor on the edge and keeps the direction; it is free again when you let go.",
+    "section_output": "Output once active",
+    "release_hold_note": "In “Hold a key” mode the stick releases when you let go, not by distance.",
+    "field_taken": "Used as the hold key: it only drags",
     "mouse_hint": "While the stick is active, mouse L/R/M/side/wheel can trigger extra gamepad buttons or macros. Click a field to focus, then click a key/macro on the right panel to assign.",
     "lclick": "L-Click",
     "rclick": "R-Click",
@@ -508,11 +538,12 @@
     "command_triggered": "Voice triggered: {phrase}"
   },
   "voice_dialog": {
-    "title": "Voice Command Settings",
+    "title": "Voice Mapping",
     "tip": "Add voice commands to trigger keys by speaking in run mode",
     "language": "Language",
     "phrase": "Voice Command",
     "phrase_placeholder": "Spoken phrase",
+    "short_phrase_hint": "Very short phrases are easily set off by other sounds. They only fire once you finish speaking, so they react a little later. 2–4 syllables work best.",
     "keys": "Trigger Keys",
     "action": "Action",
     "action_click": "Click",
@@ -684,7 +715,7 @@
     "edit_hint": "Double-click to edit | Drag to move | Resize from bottom-right"
   },
   "run_bubble": {
-    "tip": "Left-click · Show/hide toolbar\nRight-click · Show/hide buttons (F7)\nMiddle-click · Stop running\nDrag · Move",
+    "tip": "Left-click · Expand the toolbar\nRight-click · Show/hide buttons (F7)\nMiddle-click · Stop running\nDrag · Move",
     "fallback": "TEGG"
   },
   "gp_install_msg": {
@@ -724,5 +755,28 @@
     "unknown": "Unknown error: {error}",
     "source_run": "Cannot update in place when running from source; run the packaged TEGG Touch",
     "launch_failed": "Failed to start the updater: {error}"
+  },
+  "config_brush": {
+    "title": "Settings Brush",
+    "close": "Close the settings brush",
+    "minimize": "Minimize",
+    "restore": "Expand",
+    "hint": "Drag a setting onto a button and let go, or click its brush and then click buttons. Click the brush again, press Esc or right-click to stop. Overwrites the target's name and actions.",
+    "brush_tip": "Turn on, then click buttons to paint this setting onto them",
+    "no_actions": "(no actions)",
+    "unnamed": "(unnamed)",
+    "armed": "Brush: {name}. Click buttons to paint; Esc / right-click to stop",
+    "painted": "Painted “{name}”",
+    "undone": "Undone",
+    "undo": "Undo",
+    "undo_n": "Undo ({n})"
+  },
+  "selection": {
+    "tip_one": "Selected “{name}”",
+    "tip_wheel": "Selected the centre wheel",
+    "tip_many": "{n} selected",
+    "tip_help": "Hold Ctrl to add or drag a box · Esc to clear",
+    "unnamed": "unnamed button",
+    "count": "{n} selected"
   }
 }

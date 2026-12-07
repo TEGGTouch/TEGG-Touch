@@ -632,7 +632,7 @@ class CameraAssistDialog(QDialog):
         enable_col = QVBoxLayout(self._enable_box)
         enable_col.setContentsMargins(0, 0, 0, 0)
         enable_col.setSpacing(0)
-        self._enable = _CheckToggle(ui_text('本方案启用摄像头辅助', 'Use Camera Assist in this profile'),
+        self._enable = _CheckToggle(ui_text('运行时启用摄像头辅助', 'Enable Camera Assist on run'),
                                     fn, self._cfg['enabled'])
         self._enable.toggled = self._on_enable_toggled
         self._enable._box.setFixedSize(18, 18)

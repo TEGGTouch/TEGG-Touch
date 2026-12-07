@@ -265,7 +265,7 @@ class GamepadMappingDialog(QDialog):
         enable_col = QVBoxLayout(self._enable_box)
         enable_col.setContentsMargins(0, 0, 0, 0)
         enable_col.setSpacing(0)
-        self._enable = _CheckToggle(ui_text('本方案启用手柄辅助输入', 'Use Gamepad Assist in this profile'),
+        self._enable = _CheckToggle(ui_text('运行时启用手柄辅助', 'Enable Gamepad Assist on run'),
                                     fn, self._cfg['enabled'])
         self._enable.toggled = self._on_enable_toggled
         self._enable._box.setFixedSize(18, 18)

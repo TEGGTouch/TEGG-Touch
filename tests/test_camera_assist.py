@@ -1006,7 +1006,8 @@ class ToolbarTests(unittest.TestCase):
         bar = EditToolbar()
         try:
             bar.set_input_tab('camera')
-            self.assertEqual(bar._input_stack.currentIndex(), 3)
+            from views.edit_toolbar import INPUT_TABS
+            self.assertEqual(bar._input_stack.currentIndex(), INPUT_TABS.index('camera'))
             bar.set_camera_assist_state('missing')
             self.assertEqual(bar._cam_btn._text_lbl.text(), '下载组件')
             self.assertIn('需要先下载组件', bar._cam_status_lbl.text())

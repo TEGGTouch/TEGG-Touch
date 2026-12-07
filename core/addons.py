@@ -32,7 +32,10 @@ edits to the recognition code apply without rebuilding. ``TEGG_ADDON_DIR_<ID>``
 Install flow (worker thread): manifest -> download .part with size + SHA256 check ->
 validate archive paths -> extract to a staging folder -> check addon.json -> swap
 into place. A half-installed add-on is never visible. Uninstalling an add-on that is
-loaded in this process only marks it; it is removed at the next start.
+loaded in this process only marks it; it is removed at the next start. Updating one that is
+loaded (its native DLLs cannot be unloaded) downloads and verifies the new version into
+``addons/.update-<id>/``; main.py puts it in place at the next start before anything loads it
+(apply_staged), so the user only has to restart — the UI offers 「立即重启」.
 """
 
 from __future__ import annotations
@@ -65,6 +68,26 @@ REGISTRY = {
         'name': ('摄像头辅助组件', 'Camera Assist component'),
         'approx_mb': 42,
         'paths': ('site', 'model'),
+    },
+    # 语音V2: CTC acoustic model + numpy / onnxruntime / fbank / sentencepiece / pypinyin
+    # (the app build excludes these; scripts/build_voice_addon.py)
+    'voice-model': {
+        'api': 1,
+        'module': 'voice_v2',
+        'name': ('语音V2 模组（含中文）', 'Voice V2 module (with Chinese)'),
+        'approx_mb': 90,
+        'paths': ('site', 'model'),
+    },
+    # 语音V2 English: SenseVoice model (+ embedding output) and an English 'should not fire' pack.
+    # Data only — the code is in voice-model (voice_v2.en), which must be installed too.
+    # (scripts/build_voice_en_addon.py)
+    'voice-model-en': {
+        'api': 1,
+        'module': None,
+        'name': ('语音V2 英文包', 'Voice V2 English pack'),
+        'approx_mb': 168,
+        'paths': ('model',),
+        'any_python': True,
     },
     # 「蛋挞配置助手」 AI skill: text only, updated without a new app version (core/mcp_skills.py)
     'teggtouch-skill': {
@@ -371,8 +394,26 @@ def download(release: AddonRelease, dest: str, progress=None, cancelled=None, op
         raise
 
 
+UPDATE_PREFIX = '.update-'      # addons/.update-<id>/: a verified new version waiting for the next start
+
+
+def update_dir(addon_id: str, root: str = None) -> str:
+    return os.path.join(root or addons_root(), UPDATE_PREFIX + addon_id)
+
+
+def staged_version(addon_id: str) -> str | None:
+    """Version of a downloaded update that is put in place at the next start (the add-on was in use)."""
+    path = update_dir(addon_id)
+    try:
+        return read_info(path).get('version') if os.path.isfile(os.path.join(path, 'addon.json')) else None
+    except (OSError, ValueError, AddonError):
+        return None
+
+
 def install_archive(addon_id: str, archive_path: str) -> str:
-    """Extract a verified archive into place (staging folder + rename)."""
+    """Extract a verified archive into place (staging folder + rename). When the add-on is loaded in this
+    process (its DLLs cannot be swapped while in use), the new version is kept in update_dir() and put in
+    place at the next start (apply_staged); the return value is then that folder (see staged_version)."""
     validate_archive(archive_path, addon_id)
     root = addons_root()
     os.makedirs(root, exist_ok=True)
@@ -384,9 +425,17 @@ def install_archive(addon_id: str, archive_path: str) -> str:
             raise AddonError('补充包内容和清单不一致')
         target = install_dir(addon_id)
         old = None
+        if os.path.exists(target) and is_loaded(addon_id):
+            waiting = update_dir(addon_id)
+            if os.path.isdir(waiting):
+                shutil.rmtree(waiting)
+            os.replace(staging, waiting)
+            staging = None
+            _clear_pending_removal(addon_id)
+            log.info('补充包正在使用, 新版本已下载, 下次启动时换上: %s -> %s', addon_id, waiting)
+            return waiting
+        _drop_staged(addon_id)
         if os.path.exists(target):
-            if is_loaded(addon_id):
-                raise AddonError('组件正在使用，请重启蛋挞后再更新')
             old = tempfile.mkdtemp(prefix=f'.old-{addon_id}-', dir=root)
             os.rmdir(old)
             os.replace(target, old)
@@ -418,7 +467,8 @@ def install(addon_id: str, progress=None, cancelled=None) -> dict:
             raise AddonError('cancelled')
         progress('install', 0, 0)
         path = install_archive(addon_id, archive)
-        return {'version': release.version, 'path': path, 'size': release.size}
+        return {'version': release.version, 'path': path, 'size': release.size,
+                'staged': path == update_dir(addon_id)}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -438,8 +488,15 @@ def _clear_pending_removal(addon_id: str):
         pass
 
 
+def _drop_staged(addon_id: str):
+    path = update_dir(addon_id)
+    if os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def uninstall(addon_id: str) -> str:
     """'removed' | 'pending' (loaded now; removed at next start) | 'missing'."""
+    _drop_staged(addon_id)                  # a downloaded update never brings it back
     target = install_dir(addon_id)
     if not os.path.isdir(target):
         return 'missing'
@@ -450,6 +507,45 @@ def uninstall(addon_id: str) -> str:
         return 'pending'
     shutil.rmtree(target)
     return 'removed'
+
+
+def apply_staged(root: str) -> list:
+    """At startup, before anything loads an add-on (main.py calls it before the MSVC runtime preload,
+    which loads DLLs from the voice-model folder): put downloaded updates in place. Logging is not set up
+    yet, so it returns [(addon_id, version or error text)] for main to log. Never raises."""
+    done = []
+    for addon_id in REGISTRY:
+        waiting = update_dir(addon_id, root)
+        if not os.path.isdir(waiting):
+            continue
+        try:
+            info = read_info(waiting)
+            if check_info(addon_id, info):
+                shutil.rmtree(waiting, ignore_errors=True)          # not for this app / Python: drop it
+                done.append((addon_id, 'incompatible, dropped'))
+                continue
+            target = os.path.join(root, addon_id)
+            old = None
+            if os.path.exists(target):
+                old = tempfile.mkdtemp(prefix=f'.old-{addon_id}-', dir=root)
+                os.rmdir(old)
+                os.replace(target, old)
+            try:
+                os.replace(waiting, target)
+            except OSError:
+                if old:
+                    os.replace(old, target)                     # put the old version back
+                raise
+            try:
+                os.remove(os.path.join(root, f'{addon_id}.remove'))
+            except OSError:
+                pass
+            if old:
+                shutil.rmtree(old, ignore_errors=True)          # leftovers go in cleanup_pending()
+            done.append((addon_id, info.get('version', '?')))
+        except Exception as e:  # noqa: BLE001 - the old version stays usable
+            done.append((addon_id, f'failed: {e}'))
+    return done
 
 
 def cleanup_pending():

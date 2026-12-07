@@ -836,6 +836,12 @@ def describe_profile(name: str | None = None) -> dict:
     }
     out["gamepad_assist"] = gamepad_config(c.get("gamepad_mapping"))
     out["camera_assist"] = camera_config(c.get("camera_assist"))
+    v2 = voice2_overview(name)
+    out["voice"] = {"voice_mode": v2["voice_mode"], "run_enabled": v2["run_enabled"],
+                    "note": "voice_mode=v2 时用语音V2 的口令（voice2，list_voice_phrases 查看详情），"
+                            "v1 时用 voice_commands。运行时是否启动语音看 run_enabled（voice_auto_start）。"}
+    out["voice2"] = {k: v2[k] for k in ("recording_lang", "module_ready", "mapped_count", "pending", "notes") if k in v2}
+    out["voice2"]["mapped"] = [p for p in v2["phrases"] if p["mapping"]]
     out.pop("macros", None)
     out.pop("gp_macros", None)
     return out
@@ -941,6 +947,193 @@ def set_camera_assist(config: dict, name: str | None = None) -> dict:
     Refuses (saves nothing) when entries would be dropped, and explains the format."""
     from engine.camera_mapper import normalize_config
     return _set_assist("camera_assist", config, normalize_config, CAMERA_FORMAT, name)
+
+
+# ════════════════════════════════════════════════════════════════
+# 语音V2 (MCP API 2): the profile's phrase mapping. Phrases + recordings live in the global voice
+# library (core/voice_library.py); an AI cannot record, so a phrase not recorded yet is stored as
+# 待补录 (mapping + its words) and the player records it in 语音映射 → 补录.
+# ════════════════════════════════════════════════════════════════
+
+V2_RECORD_HOW = ('请玩家打开蛋挞，在编辑工具栏点「语音辅助」，选「语音V2（推荐）」，打开「语音映射」，'
+                 '选中标着「待补录」的口令点「补录」，每句录 3 遍。录完就能用。')
+V2_OPTIONS = ('hold', 'long', 'repeat_ms', 'stop_s', 'click_ms')
+
+
+def _v2_state(c: dict, lib: dict) -> dict:
+    from core import addons
+    from core import voice_library as vl
+    lang = vl.current_lang(lib)
+    return {"voice_mode": vl.voice_mode(c), "run_enabled": bool(c.get("voice_auto_start", True)),
+            "recording_lang": lang, "module_ready": addons.status("voice-model") == "ready",
+            "lang_ready": vl.lang_ready(lang)}
+
+
+def _v2_notes(state: dict, pending: list) -> list:
+    notes = []
+    if state["voice_mode"] != "v2":
+        notes.append("这个方案现在用的是「语音」（旧版），语音V2 的口令不会生效；用 set_voice_mode（mode=v2）切换。")
+    if not state["run_enabled"]:
+        notes.append("这个方案的「运行时启用语音」是关的；用 set_setting（key=voice_auto_start, value=true）打开。")
+    if not state["module_ready"]:
+        notes.append("这台电脑还没有下载语音V2 模组：玩家第一次打开语音V2 时会提示下载（约 90 MB），"
+                     "也可以在 设置 → 驱动和组件 下载。")
+    elif not state["lang_ready"]:
+        notes.append("录音语言是英文，还需要下载英文包（设置 → 驱动和组件）。")
+    if pending:
+        notes.append(f"{len(pending)} 句口令还没有录音（待补录）：" + V2_RECORD_HOW)
+    return notes
+
+
+def voice2_overview(name: str | None = None) -> dict:
+    """语音V2 of a profile: version in use, the library phrases of the recording language with what each
+    does here, and the 待补录 ones (mapped, not recorded on this computer)."""
+    from core import voice_library as vl
+    name = ConfigTools._resolve_name(name)
+    c = cfg.load_profile(name)
+    lib = vl.load()
+    state = _v2_state(c, lib)
+    binds = vl.bindings(c)
+    phrases = []
+    for e in vl.entries_of(lib, state["recording_lang"]):
+        b = binds.get(e["id"])
+        phrases.append({"id": e["id"], "text": e["text"], "lang": e.get("lang", "zh"),
+                        "mapping": b if vl.is_mapped(b) else None})
+    pending = [dict(p, mapping=binds.get(p["id"])) for p in vl.pending(c, lib, state["recording_lang"])]
+    other = sum(1 for eid, b in binds.items() if vl.is_mapped(b)
+                and (vl.entry_for(lib, eid, vl.phrases_of(c)) or vl.phrases_of(c).get(eid) or {}).get("lang",
+                    state["recording_lang"]) != state["recording_lang"])
+    out = {"ok": True, "profile": name, **state, "phrases": phrases, "pending": pending,
+           "mapped_count": sum(1 for p in phrases if p["mapping"]) + len(pending),
+           "other_language_mapped": other, "old_voice_commands": len(c.get("voice_commands") or [])}
+    notes = _v2_notes(state, pending)
+    if notes:
+        out["notes"] = notes
+    return out
+
+
+def set_voice_mode(mode: str, name: str | None = None) -> dict:
+    """Which voice version the profile uses: 'v1' 语音 | 'v2' 语音V2（推荐）. Both keep their settings."""
+    from core import voice_library as vl
+    if mode not in ("v1", "v2"):
+        return {"ok": False, "error": "mode 须为 v1（语音）或 v2（语音V2，推荐）"}
+    name = ConfigTools._resolve_name(name)
+    c = cfg.load_profile(name)
+    before = vl.voice_mode(c)
+    c["voice_mode"] = mode
+    _save(name, c)
+    out = {"ok": True, "profile": name, "before": before, "after": mode}
+    if mode == "v2":
+        lib = vl.load()
+        state = _v2_state(c, lib)
+        notes = _v2_notes(state, vl.pending(c, lib, state["recording_lang"]))
+        if not vl.runtime_commands(c, lib) and not vl.pending(c, lib):
+            notes.append("这个方案还没有语音V2 口令：用 map_voice_phrases 配置。")
+        if notes:
+            out["notes"] = notes
+    return out
+
+
+def _v2_binding(item: dict):
+    """One map_voice_phrases item → (binding, error). keys: a key / combo / xmacro:Name, or
+    cancel / cancel:last / cancel:all (取消操作), or recenter / recenter:<target> (回中)."""
+    from core import voice_library as vl
+    keys = str(item.get("keys") or "").strip()
+    if not keys:
+        return None, "keys 不能为空（要取消映射用 unmap_voice_phrase）"
+    raw = {"keys": keys, "action": item.get("action") or "click", "mode": "key"}
+    low = keys.lower()
+    if low == "cancel" or low.startswith("cancel:"):
+        scope = low.split(":", 1)[1] if ":" in low else "last"
+        if scope not in vl.CANCEL_SCOPES:
+            return None, "取消操作只能是 cancel:last（松开上一个）或 cancel:all（全部松开）"
+        raw.update(keys=f"cancel:{scope}", mode="cancel", action="click")
+    elif low == "recenter" or low.startswith("recenter:"):
+        target = keys.split(":", 1)[1].strip() if ":" in keys else "screen"
+        raw.update(keys=f"recenter:{target or 'screen'}", mode="recenter", action="click",
+                   recenter_target=target or "screen")
+    if raw["action"] not in ("click", "press", "release", "auto"):
+        return None, "action 须为 click / press / release / auto"
+    for k in V2_OPTIONS:
+        if item.get(k) is not None:
+            raw[k] = item[k]
+    b = vl.bindings({"voice2_bindings": {"x": raw}})["x"]
+    for k in ("repeat_ms", "stop_s", "click_ms"):
+        if item.get(k) is not None and k not in b and (k != "click_ms" or b["action"] in ("click", "auto")) \
+                and (k == "click_ms" or b["action"] == "auto"):
+            lo, hi = {"repeat_ms": vl.REPEAT_MS, "stop_s": vl.STOP_S, "click_ms": vl.CLICK_MS}[k]
+            return None, f"{k} 须在 {lo}～{hi} 之间"
+    return b, ""
+
+
+def map_voice_phrases(items: list, name: str | None = None) -> dict:
+    """Give phrases keys in this profile (all or nothing). A phrase is found by id or by its words in the
+    recording language; words not in the library become a 待补录 phrase the player records later."""
+    from core import voice_library as vl
+    name = ConfigTools._resolve_name(name)
+    c = cfg.load_profile(name)
+    lib = vl.load()
+    lang_now = vl.current_lang(lib)
+    binds = dict(c.get("voice2_bindings") or {}) if isinstance(c.get("voice2_bindings"), dict) else {}
+    known = vl.phrases_of(c)
+    done, created = [], 0
+    for i, item in enumerate(items, 1):
+        word = " ".join(str(item.get("phrase") or "").split())
+        if not word:
+            return {"ok": False, "error": f"第 {i} 项：phrase 不能为空。这一批都没有改。"}
+        lang = item.get("lang") or lang_now
+        if lang not in vl.LANGS:
+            return {"ok": False, "error": f"第 {i} 项：lang 须为 zh 或 en。这一批都没有改。"}
+        b, problem = _v2_binding(item)
+        if problem:
+            return {"ok": False, "error": f"第 {i} 项「{word}」：{problem}。这一批都没有改。"}
+        e = vl.find(lib, word) or vl.find_text(lib, word, lang)
+        eid = e["id"] if e else next((k for k, p in known.items() if p["text"] == word and p["lang"] == lang), None)
+        if e is None:
+            if len(word) > 30:
+                return {"ok": False, "error": f"第 {i} 项：口令太长（最多 30 个字），口令要短。这一批都没有改。"}
+            if (lang == "zh") != vl.has_cjk(word):
+                return {"ok": False, "error": f"第 {i} 项「{word}」：和录音语言 {lang} 不一致"
+                        f"（{'中文口令要用汉字' if lang == 'zh' else '英文口令不能有汉字'}）。这一批都没有改。"}
+            if eid is None:
+                eid = vl.new_entry(word, lang)["id"]
+                created += 1
+            known[eid] = {"text": word, "lang": lang}
+        binds[eid] = b
+        done.append({"id": eid, "phrase": e["text"] if e else word, "lang": e.get("lang", lang) if e else lang,
+                     "recorded": e is not None, "mapping": b})
+    c["voice2_bindings"] = binds
+    c[vl.PHRASES_KEY] = known
+    c[vl.PHRASES_KEY] = vl.phrase_texts(c, lib)
+    _save(name, c)
+    state = _v2_state(c, lib)
+    pending = [d for d in done if not d["recorded"]]
+    out = {"ok": True, "profile": name, "count": len(done), "mapped": done, "new_pending": created}
+    notes = _v2_notes(state, pending)
+    if notes:
+        out["notes"] = notes
+    return out
+
+
+def unmap_voice_phrase(phrase: str, name: str | None = None) -> dict:
+    """Clear a phrase's key in this profile (back to 缺指令); the phrase and its recordings stay in the library."""
+    from core import voice_library as vl
+    name = ConfigTools._resolve_name(name)
+    c = cfg.load_profile(name)
+    lib = vl.load()
+    word = " ".join(str(phrase or "").split())
+    binds = dict(c.get("voice2_bindings") or {}) if isinstance(c.get("voice2_bindings"), dict) else {}
+    known = vl.phrases_of(c)
+    e = vl.find(lib, word) or vl.find_text(lib, word, vl.current_lang(lib)) or vl.find_text(lib, word)
+    eid = e["id"] if e else (word if word in binds else next((k for k, p in known.items() if p["text"] == word), None))
+    if eid is None or not vl.is_mapped(binds.get(eid)):
+        return {"ok": False, "error": f"这个方案没有给「{word}」配按键（用 list_voice_phrases 查看）"}
+    removed = binds.pop(eid)
+    c["voice2_bindings"] = binds
+    c[vl.PHRASES_KEY] = vl.phrase_texts(c, lib)
+    _save(name, c)
+    return {"ok": True, "profile": name, "phrase": e["text"] if e else known.get(eid, {}).get("text", word),
+            "removed": removed}
 
 
 def recent_changes(limit: int = 10) -> dict:

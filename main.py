@@ -18,16 +18,37 @@ else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(_APP_DIR)
 
+# 补充包: 上次运行时正在使用、已下载好的新版本在这里换上 (必须在下面加载模型包里的 DLL 之前)
+_addon_updates = []
+if '--mcp' not in sys.argv and '--hidhide-watchdog' not in sys.argv:
+    try:
+        from core.addons import apply_staged as _apply_addon_updates
+        _addon_updates = _apply_addon_updates(os.path.join(_APP_DIR, 'addons'))
+    except Exception as _e:  # noqa: BLE001
+        _addon_updates = [('?', f'failed: {_e}')]
+
+# 语音V2 模型包 (onnxruntime) 需要较新的 msvcp140.dll; PyQt6 自带 2020 年的旧版, 先加载谁就用谁。
+# 必须在任何 PyQt6 导入之前 (见 core/msvc_runtime.py)
+from core.msvc_runtime import preload as _preload_msvc
+_preload_msvc(_APP_DIR)
+
 # 给用户自己的 AI agent 用的 MCP 服务 (stdio): 不开界面、不写会话日志, 见 core/mcp_server.py
 if '--mcp' in sys.argv:
     from core.mcp_server import main as _mcp_main
     sys.exit(_mcp_main())
+
+# 手柄辅助看门狗: 蛋挞隐藏着真手柄时意外退出, 由它把手柄还原 (见 core/hidhide_watchdog.py)
+if '--hidhide-watchdog' in sys.argv:
+    from core.hidhide_watchdog import main as _watchdog_main
+    sys.exit(_watchdog_main(sys.argv))
 
 # 日志系统 (按会话归档 + UTF-8 + 环境头 + 异常钩子)
 from core.log_setup import setup_logging, install_excepthook
 _debug = ('--debug' in sys.argv) or bool(os.environ.get('TEGG_DEBUG'))
 setup_logging(debug=_debug)
 install_excepthook()
+for _addon_id, _result in _addon_updates:
+    logging.getLogger(__name__).info('补充包更新 (启动时换上): %s -> %s', _addon_id, _result)
 logger = logging.getLogger(__name__)
 
 # 系统层调优：高优先级 + 刷新率自适应 (Win 平台生效，结果缓存)
@@ -159,6 +180,14 @@ def main():
             addons.cleanup_pending()
         except Exception:
             logging.getLogger(__name__).exception("清理补充包残留失败")
+
+        # 卡死记录: 主线程 10 秒没回到事件循环 → 所有线程的调用栈写进 logs/hang.log (见 core/hang_watch.py)
+        try:
+            from core import hang_watch
+            hang_watch.start(os.path.join(_APP_DIR, 'logs'))
+            app.aboutToQuit.connect(hang_watch.stop)
+        except Exception:
+            logging.getLogger(__name__).exception("卡死记录启动失败")
 
         window = OverlayWindow()
         window.show()

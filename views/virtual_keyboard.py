@@ -55,7 +55,7 @@ def _detect_icon_font():
     else:
         _ICON_FONT = ""
 
-# ── 键名映射 (内部名 → keyboard 库名) ──
+# ── 键名映射 (内部名 → input_engine 键名) ──
 _KB_KEY_MAP = {
     "caps": "caps lock",
     "printscreen": "print screen",
@@ -79,7 +79,9 @@ _SHIFT_LABEL_MAP = {
 
 # 粘滞键
 STICKY_TOGGLE = {"caps", "numlock", "scrolllock"}
-STICKY_HOLD = {"shift", "ctrl", "alt"}
+# 左右修饰键分开: 有的游戏分左右 Shift / Ctrl / Alt
+STICKY_HOLD = {"shift", "right shift", "ctrl", "right ctrl", "alt", "right alt"}
+SHIFT_KEYS = ("shift", "right shift")
 
 # ── 字符映射 (key_name → 可插入字符) ──
 _CHAR_MAP = {
@@ -163,7 +165,7 @@ _ALL_KEYS = [
     ("M", "m", 8.25, 4, 1, 1, False),
     (",", ",", 9.25, 4, 1, 1, False), (".", ".", 10.25, 4, 1, 1, False),
     ("/", "/", 11.25, 4, 1, 1, False),
-    ("Shift", "shift", 12.25, 4, 2.75, 1, True),
+    ("Shift", "right shift", 12.25, 4, 2.75, 1, True),
     # Arrow up
     ("\u2191", "up", NAV_OFF + 1, 4, 1, 1, True),
 
@@ -172,8 +174,8 @@ _ALL_KEYS = [
     ("Win", "win", 1.25, 5, 1.25, 1, True),
     ("Alt", "alt", 2.5, 5, 1.25, 1, True),
     ("Space", "space", 3.75, 5, 6.25, 1, True),
-    ("Alt", "alt", 10, 5, 1.25, 1, True),
-    ("Ctrl", "ctrl", 11.25, 5, 1.25, 1, True),
+    ("Alt", "right alt", 10, 5, 1.25, 1, True),
+    ("Ctrl", "right ctrl", 11.25, 5, 1.25, 1, True),
     # Arrow keys
     ("\u2190", "left", NAV_OFF, 5, 1, 1, True),
     ("\u2193", "down", NAV_OFF + 1, 5, 1, 1, True),
@@ -352,19 +354,14 @@ class VirtualKeyboard(QWidget):
             self._toggle_sticky(key_name)
             return
 
-        # 智能路由: 有焦点输入框 → 直接插入; 否则 → keyboard 模拟
+        # 智能路由: 有焦点输入框 → 直接插入; 否则 → 系统模拟
+        # 走 input_engine (扫描码 + 扩展标志 + 自注入标记): 左右修饰键、小键盘回车、
+        # 方向键都发对; 不被「键位映射」再转一次 — 软键盘按什么就发什么
         target = self._find_focused_input()
         if target is not None:
             self._insert_to_line_edit(target, key_name)
         else:
-            mapped = _KB_KEY_MAP.get(key_name, key_name)
-            try:
-                import keyboard as _kb
-                _kb.press_and_release(mapped)
-            except ImportError:
-                pass
-            except Exception:
-                pass
+            trigger(_KB_KEY_MAP.get(key_name, key_name), 'c')
 
         # 发出信号 (供外部监听)
         mapped = _KB_KEY_MAP.get(key_name, key_name)
@@ -374,18 +371,13 @@ class VirtualKeyboard(QWidget):
         self._flash_key(key_name)
 
         # 自动释放 Hold 粘滞键 (匹配原版 _release_all_sticky_modifiers)
-        had_shift = self._sticky_state.get("shift", False)
+        had_shift = self._shift_on()
         for sk in list(STICKY_HOLD):
             if self._sticky_state.get(sk, False):
                 self._sticky_state[sk] = False
                 self._update_sticky_visual(sk)
                 if target is None:
-                    try:
-                        import keyboard as _kb
-                        sk_mapped = _KB_KEY_MAP.get(sk, sk)
-                        _kb.release(sk_mapped)
-                    except Exception:
-                        pass
+                    trigger(_KB_KEY_MAP.get(sk, sk), 'r')
         # 更新 Shift 标签
         if had_shift:
             self._update_shift_labels(False)
@@ -400,25 +392,19 @@ class VirtualKeyboard(QWidget):
         self._update_sticky_visual(key_name)
 
         mapped = _KB_KEY_MAP.get(key_name, key_name)
-        try:
-            import keyboard as _kb
-            if key_name in STICKY_TOGGLE:
-                # OS 级 toggle 键: 每次点击 press_and_release
-                _kb.press_and_release(mapped)
-            else:
-                # Hold 键: 按一次 press, 再按一次 release
-                if self._sticky_state[key_name]:
-                    _kb.press(mapped)
-                else:
-                    _kb.release(mapped)
-        except ImportError:
-            pass
-        except Exception:
-            pass
+        if key_name in STICKY_TOGGLE:
+            # OS 级 toggle 键: 每次点击按一下
+            trigger(mapped, 'c')
+        else:
+            # Hold 键: 按一次按住, 再按一次松开
+            trigger(mapped, 'p' if self._sticky_state[key_name] else 'r')
 
-        # Shift 切换时更新标签
-        if key_name == "shift":
-            self._update_shift_labels(self._sticky_state["shift"])
+        # Shift 切换时更新标签 (左右任一按住都算)
+        if key_name in SHIFT_KEYS:
+            self._update_shift_labels(self._shift_on())
+
+    def _shift_on(self):
+        return any(self._sticky_state.get(k, False) for k in SHIFT_KEYS)
 
     def _update_sticky_visual(self, key_name):
         """更新粘滞键视觉状态"""
@@ -432,9 +418,14 @@ class VirtualKeyboard(QWidget):
         """按键闪烁反馈"""
         for btn in self._key_buttons.get(key_name, []):
             btn.setStyleSheet(self._key_style(C_KEY_ACT))
-            QTimer.singleShot(120, lambda b=btn, kn=key_name:
-                              b.setStyleSheet(self._key_style(
-                                  C_KEY_MOD if kn in STICKY_HOLD | STICKY_TOGGLE else C_KEY)))
+            QTimer.singleShot(120, lambda b=btn, kn=key_name: self._unflash(b, kn))
+
+    def _unflash(self, btn, key_name):
+        # 120ms 内软键盘可能已被销毁 (关闭程序 / 测试收尾): 碰已删的按钮会直接崩溃
+        from PyQt6 import sip
+        if sip.isdeleted(self) or sip.isdeleted(btn):
+            return
+        btn.setStyleSheet(self._key_style(C_KEY_MOD if key_name in STICKY_HOLD | STICKY_TOGGLE else C_KEY))
 
     def _update_shift_labels(self, active):
         """更新 Shift 激活时的按键标签"""
@@ -493,7 +484,7 @@ class VirtualKeyboard(QWidget):
 
     def _insert_to_line_edit(self, widget, key_name):
         """将按键直接插入到 QLineEdit (移植自原版 _insert_to_entry)"""
-        shift_on = self._sticky_state.get("shift", False)
+        shift_on = self._shift_on()
 
         # Backspace
         if key_name == "backspace":
@@ -532,7 +523,7 @@ class VirtualKeyboard(QWidget):
             return
 
         # 修饰键 / 功能键 / 方向上下 → 忽略
-        if key_name in ("ctrl", "alt", "win", "shift", "caps",
+        if key_name in STICKY_HOLD or key_name in ("win", "caps",
                          "numlock", "scrolllock", "esc",
                          "up", "down", "insert", "pause",
                          "printscreen", "pgup", "pgdn") or key_name.startswith("f"):
@@ -576,23 +567,15 @@ class VirtualKeyboard(QWidget):
             self._focus_connected = False
         self._last_focused_input = None
 
-        try:
-            import keyboard as _kb
-            for mod in ("shift", "ctrl", "alt"):
-                if self._sticky_state.get(mod, False):
-                    self._sticky_state[mod] = False
-                    mapped = _KB_KEY_MAP.get(mod, mod)
-                    try:
-                        _kb.release(mapped)
-                    except Exception:
-                        pass
-                    self._update_sticky_visual(mod)
-            # toggle 键只重置 UI 标记
-            for tk_key in STICKY_TOGGLE:
-                self._sticky_state[tk_key] = False
-                self._update_sticky_visual(tk_key)
-        except ImportError:
-            pass
+        for mod in STICKY_HOLD:
+            if self._sticky_state.get(mod, False):
+                self._sticky_state[mod] = False
+                trigger(_KB_KEY_MAP.get(mod, mod), 'r')
+                self._update_sticky_visual(mod)
+        # toggle 键只重置 UI 标记
+        for tk_key in STICKY_TOGGLE:
+            self._sticky_state[tk_key] = False
+            self._update_sticky_visual(tk_key)
         # 恢复 shift 键帽
         self._update_shift_labels(False)
         super().hideEvent(event)

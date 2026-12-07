@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PyQt6.QtGui import QMouseEvent, QColor
 from PyQt6.QtTest import QSignalSpy, QTest
-from PyQt6.QtWidgets import QApplication, QScrollArea, QColorDialog, QStyle, QStyleOptionSlider
+from PyQt6.QtWidgets import QApplication, QPushButton, QScrollArea, QColorDialog, QStyle, QStyleOptionSlider
 
 from core.i18n import load_locale, t
 from models.button_model import ButtonData
@@ -75,7 +75,9 @@ class RedesignTests(unittest.TestCase):
         app.processEvents()
         entries = [toolbar._add_kb_btn, toolbar._cb_btn, toolbar._wheel_btn,
                    toolbar._add_gp_btn, toolbar._add_stick_btn, toolbar._wheel_gp_btn,
-                   toolbar._voice_btn, toolbar._keyboard_btn, toolbar._remap_btn]
+                   toolbar._keyboard_btn, toolbar._remap_btn]
+        # 「语音映射」(旧版) (2026-12-05) widens to its label like 我的键盘 / 区域映射, never narrower
+        self.assertGreaterEqual(toolbar._voice_btn.width(), toolbar._remap_btn.width())
         self.assertEqual({button.width() for button in entries}, {toolbar._remap_btn.width()})
         self.assertGreater(toolbar._run_btn.width(), toolbar._remap_btn.width())
         wheel = QSignalSpy(toolbar.wheel_clicked)
@@ -204,10 +206,19 @@ class RedesignTests(unittest.TestCase):
         with patch.object(VoiceSettingsDialog, '_populate_mic_devices'):
             dialog = self.show(VoiceSettingsDialog([]))
         self.assertTrue(self.action(dialog, t('voice_dialog.add_command')).isEnabled())
-        self.assertFalse(self.action(dialog, t('voice_dialog.delete_command')).isEnabled())
+        self.assertFalse(self.action(dialog, t('voice_dialog.save')).isEnabled())
+        # 删除 is at the bottom of the editor column (hidden with it), not in the footer
+        self.assertFalse(any(b.text() == t('voice_dialog.delete_command') for b in dialog._ui_actions))
+        delete = next(b for b in dialog._editor_form.findChildren(QPushButton)
+                      if b.text() == t('voice_dialog.delete_command'))
+        self.assertTrue(delete.isHidden() or not delete.isVisibleTo(dialog))
         self.action(dialog, t('voice_dialog.add_command')).click()
         app.processEvents()
-        self.assertTrue(self.action(dialog, t('voice_dialog.delete_command')).isEnabled())
+        self.assertTrue(self.action(dialog, t('voice_dialog.save')).isEnabled())
+        self.assertTrue(delete.isVisibleTo(dialog))
+        # 运行时启用语音: footer, left of the first button
+        footer = dialog._ui_footer.layout()
+        self.assertLess(footer.indexOf(dialog._auto_start_cb), footer.indexOf(dialog._ui_actions[0]))
 
     def test_mapping_save_retains_source_target_mode_and_enabled_state(self):
         dialog = self.show(KeyRemapDialog([{'src': 'q', 'dst': 'e', 'mode': 'hold', 'enabled': True}]))

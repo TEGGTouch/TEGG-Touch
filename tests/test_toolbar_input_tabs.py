@@ -35,11 +35,11 @@ class ToolbarInputTabTests(unittest.TestCase):
 
     def test_buttons_are_grouped_by_input_form(self):
         bar = self.toolbar
-        for widget in (bar._mode_switch, bar._add_kb_btn, bar._voice_btn,
-                       bar._keyboard_btn, bar._switch_btn):
+        for widget in (bar._mode_switch, bar._add_kb_btn, bar._keyboard_btn, bar._switch_btn):
             self.assertEqual(self.page_of(widget), 0)
-        self.assertEqual(self.page_of(bar._remap_btn), 1)
-        self.assertEqual(self.page_of(bar._gp_map_btn), 2)
+        self.assertEqual(self.page_of(bar._voice_btn), 1)              # own tab since 2026-12-04
+        self.assertEqual(self.page_of(bar._remap_btn), 2)
+        self.assertEqual(self.page_of(bar._gp_map_btn), 3)
         self.assertTrue(bar._gp_map_btn.isEnabled())   # state-driven entry, see test_gamepad_assist
         # Row 1 keeps profile, sliders and window buttons; the switch entry moved below it.
         header_y = bar._profile_btn.mapTo(bar, QPoint()).y()
@@ -54,7 +54,7 @@ class ToolbarInputTabTests(unittest.TestCase):
         bar = self.toolbar
         spy = QSignalSpy(bar.input_tab_changed)
         bar._input_tabs.buttons['keyboard'].click()
-        self.assertEqual(bar._input_stack.currentIndex(), 1)
+        self.assertEqual(bar._input_stack.currentIndex(), 2)
         self.assertTrue(bar._input_tabs.buttons['keyboard'].isChecked())
         self.assertFalse(bar._input_tabs.buttons['mouse'].isChecked())
         bar._input_tabs.buttons['keyboard'].click()
@@ -64,17 +64,28 @@ class ToolbarInputTabTests(unittest.TestCase):
         bar = self.toolbar
         spy = QSignalSpy(bar.input_tab_changed)
         bar.set_input_tab('gamepad')
-        self.assertEqual(bar._input_stack.currentIndex(), 2)
-        bar.set_input_tab('camera')
         self.assertEqual(bar._input_stack.currentIndex(), 3)
+        bar.set_input_tab('camera')
+        self.assertEqual(bar._input_stack.currentIndex(), 4)
+        bar.set_input_tab('voice')
+        self.assertEqual(bar._input_stack.currentIndex(), 1)
         bar.set_input_tab('bogus')
         self.assertEqual(bar._input_stack.currentIndex(), 0)
         self.assertEqual(len(spy), 0)
 
+    def test_five_tabs_named_and_equally_wide(self):
+        bar = self.toolbar
+        names = [bar._input_tabs.buttons[k].text().split('  ')[-1] for k in ('mouse', 'voice', 'keyboard', 'gamepad', 'camera')]
+        self.assertEqual(names, ['鼠标辅助', '语音辅助', '键盘辅助', '手柄辅助', '摄像头辅助'])
+        widths = {bar._input_tabs.buttons[k].width() for k in bar._input_tabs.buttons}
+        self.assertLessEqual(max(widths) - min(widths), 1)
+        camera = bar._input_tabs.buttons['camera']
+        self.assertGreaterEqual(camera.width(), camera.fontMetrics().horizontalAdvance(camera.text()))
+
     def test_switching_tabs_keeps_toolbar_geometry(self):
         bar = self.toolbar
         geometry = bar.geometry()
-        for tab in ('keyboard', 'gamepad', 'camera', 'mouse'):
+        for tab in ('voice', 'keyboard', 'gamepad', 'camera', 'mouse'):
             bar._input_tabs.buttons[tab].click()
             app.processEvents()
             self.assertEqual(bar.geometry(), geometry)

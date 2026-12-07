@@ -5,7 +5,7 @@ Copying parts of one profile into another (方案管理 → 复制方案).
 Categories (the same grouping the edit toolbar uses, 「你的硬件是」):
   kb      virtual keys, keyboard type (normal / center band) + the center wheel
   gp      virtual keys, gamepad type (gp_button / gp_stick / gp_wheel)
-  voice   voice commands and voice settings
+  voice   语音 commands + settings, and 语音V2: which version, phrase mapping, words of mapped phrases
   remap   键盘辅助输入: key remap switch + mode, key_remaps, key_zones
   pad     手柄辅助输入: gamepad_mapping (sticks, buttons, gyro) — always replaced as a whole
   cam     摄像头辅助: camera_assist — always replaced as a whole
@@ -32,6 +32,7 @@ WHEEL_FIELDS = ('wheel_visible', 'wheel_enlarged', 'wheel_mode', 'wheel_offset',
                 'wheel_center_ring_visible', 'wheel_middle_ring_visible')
 VOICE_FIELDS = ('voice_enabled', 'voice_language', 'voice_commands', 'voice_mic_device',
                 'voice_auto_start', 'voice_chunk_size')
+VOICE2_FIELDS = ('voice_mode', 'voice2_bindings', 'voice2_phrases')   # recordings stay in the global library
 REMAP_FIELDS = ('key_remap_enabled', 'key_remap_mode', 'key_remaps', 'key_zones')
 GLOBAL_FIELDS = ('geometry', 'transparency', 'click_through', 'grid_size', 'scene_scale', 'sim_mode',
                  'run_toolbar_x', 'run_toolbar_y', 'wheel_style', 'cursor_styles', 'ball_styles',
@@ -154,10 +155,12 @@ def merge(src: dict, dst: dict, categories, mode: str) -> dict:
     merged['buttons'] = buttons
 
     if VOICE in categories:
+        part = _bring_macros({k: src[k] for k in VOICE_FIELDS + VOICE2_FIELDS if k in src}, src, merged)
         if mode == 'overwrite':
-            merged.update({k: src[k] for k in VOICE_FIELDS if k in src})
+            merged.update(part)
         else:
-            merged['voice_commands'] = list(merged.get('voice_commands') or []) + list(src.get('voice_commands') or [])
+            merged['voice_commands'] = list(merged.get('voice_commands') or []) + list(part.get('voice_commands') or [])
+            _append_voice2(merged, part)
 
     if REMAP in categories:
         part = _bring_macros({k: src[k] for k in REMAP_FIELDS if k in src}, src, merged)
@@ -174,6 +177,25 @@ def merge(src: dict, dst: dict, categories, mode: str) -> dict:
     if GLOBAL in categories:
         merged.update({k: src[k] for k in GLOBAL_FIELDS if k in src})
     return merged
+
+
+def _append_voice2(merged: dict, part: dict):
+    """语音V2 append: add the phrases the target has no key for yet (with their words); the target keeps
+    its own version choice and its existing phrase settings."""
+    extra = part.get('voice2_bindings')
+    if not isinstance(extra, dict) or not extra:
+        return
+    binds = dict(merged.get('voice2_bindings') or {}) if isinstance(merged.get('voice2_bindings'), dict) else {}
+    words = dict(merged.get('voice2_phrases') or {}) if isinstance(merged.get('voice2_phrases'), dict) else {}
+    src_words = part.get('voice2_phrases') if isinstance(part.get('voice2_phrases'), dict) else {}
+    for eid, b in extra.items():
+        if isinstance(b, dict) and b.get('keys') and not (binds.get(eid) or {}).get('keys'):
+            binds[eid] = b
+            if eid in src_words:
+                words[eid] = src_words[eid]
+    merged['voice2_bindings'] = binds
+    if words:
+        merged['voice2_phrases'] = words
 
 
 def _append_remaps(target: list, extra: list) -> list:

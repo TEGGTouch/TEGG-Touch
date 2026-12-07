@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import QApplication
 from core.constants import APP_VERSION
 import threading
 from core.i18n import t
-from core.update_manifest import ReleaseInfo, open_update_url, validate_archive
+from core.update_manifest import EXE_NAME, ReleaseInfo, open_update_url, package_name, validate_archive
 
 logger = logging.getLogger(__name__)
 
@@ -153,15 +153,16 @@ try {
 }
 
 $Src = $null
-if (Test-Path (Join-Path $TmpRoot "TEGGTouch.exe")) {
+$ExeName = Split-Path -Leaf $ExePath      # TEGGTouch.exe, or ProjectTouch.exe for the internal edition
+if (Test-Path (Join-Path $TmpRoot $ExeName)) {
     $Src = $TmpRoot
 } else {
     foreach ($d in Get-ChildItem -Path $TmpRoot -Directory) {
-        if (Test-Path (Join-Path $d.FullName "TEGGTouch.exe")) { $Src = $d.FullName; break }
+        if (Test-Path (Join-Path $d.FullName $ExeName)) { $Src = $d.FullName; break }
     }
 }
 if (-not $Src) {
-    Log "ERROR: TEGGTouch.exe not found in extracted zip"
+    Log "ERROR: $ExeName not found in extracted zip"
     SetStatus "新版本文件结构异常, 升级中止"
     Start-Sleep -Seconds 3
     if ($splash) { $splash.Close() }
@@ -310,7 +311,7 @@ class UpdateInstaller(QThread):
         try:
             self._release.validate()
             tmp_dir = tempfile.mkdtemp(prefix="teggtouch-update-")
-            filename = f"TEGGTouch_v{self._release.version}.zip"
+            filename = package_name(self._release.version)
             dest = os.path.join(tmp_dir, filename)
             self._dest_path = dest
 
@@ -346,7 +347,7 @@ def _get_install_dir_and_exe() -> tuple[str, str]:
         install_dir = os.path.dirname(exe_path)
     else:
         install_dir = os.getcwd()
-        exe_path = os.path.join(install_dir, "TEGGTouch.exe")
+        exe_path = os.path.join(install_dir, EXE_NAME)
     return install_dir, exe_path
 
 

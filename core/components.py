@@ -8,7 +8,7 @@ Each entry answers, without touching the network unless asked (latest_*):
     'installed' | 'missing' | 'update' | 'reboot'
 First-time installs keep their own explanation dialogs (toolbar); this page is for
 managing them afterwards — updating, reinstalling, removing.
-Built-in parts (voice models, SDL3, ...) are deliberately not listed.
+Built-in parts (the 语音 Vosk models, SDL3, ...) are deliberately not listed; the 语音V2 model pack is an add-on.
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ log = logging.getLogger(__name__)
 APP = 'app'
 GAMEPAD = 'gamepad-drivers'
 VIDEO_ASSIST = 'video-assist'
+VOICE_MODEL = 'voice-model'
+VOICE_EN = 'voice-model-en'
 SKILL = 'teggtouch-skill'
-ORDER = (APP, GAMEPAD, VIDEO_ASSIST, SKILL)
+ORDER = (APP, GAMEPAD, VIDEO_ASSIST, VOICE_MODEL, VOICE_EN, SKILL)
 
 
 def _cmp(a: str | None, b: str | None) -> int:
@@ -103,10 +105,10 @@ def gamepad_info() -> dict:
             'needs': [d['key'] for d in drivers if d['state'] in ('missing', 'update')]}
 
 
-def addon_info(latest: str | None = None) -> dict:
+def addon_info(latest: str | None = None, addon_id: str = VIDEO_ASSIST) -> dict:
     from core import addons
-    status = addons.status(VIDEO_ASSIST)
-    installed = addons.installed_version(VIDEO_ASSIST) if status == 'ready' else None
+    status = addons.status(addon_id)
+    installed = addons.installed_version(addon_id) if status == 'ready' else None
     if status == 'missing':
         state = 'missing'
     elif status == 'incompatible':
@@ -115,9 +117,9 @@ def addon_info(latest: str | None = None) -> dict:
         state = 'update'
     else:
         state = 'installed'
-    return {'id': VIDEO_ASSIST, 'installed': installed, 'latest': latest, 'state': state,
-            'dev': addons.is_dev(VIDEO_ASSIST), 'loaded': addons.is_loaded(VIDEO_ASSIST),
-            'approx_mb': addons.REGISTRY[VIDEO_ASSIST]['approx_mb']}
+    return {'id': addon_id, 'installed': installed, 'latest': latest, 'state': state,
+            'dev': addons.is_dev(addon_id), 'loaded': addons.is_loaded(addon_id),
+            'approx_mb': addons.REGISTRY[addon_id]['approx_mb']}
 
 
 def skill_info(latest: str | None = None) -> dict:
@@ -143,7 +145,7 @@ def latest_app_version() -> str:
     return fetch_latest().version
 
 
-def latest_addon_version() -> str:
+def latest_addon_version(addon_id: str = VIDEO_ASSIST) -> str:
     """Network: the newest add-on version for this Python."""
     from core import addons
-    return addons.fetch_release(VIDEO_ASSIST).version
+    return addons.fetch_release(addon_id).version

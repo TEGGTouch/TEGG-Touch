@@ -589,18 +589,18 @@ _CAT_REMAP, _CAT_PAD, _CAT_CAM = profile_merge.REMAP, profile_merge.PAD, profile
 _CAT_GLOBAL = profile_merge.GLOBAL
 _ALL_CATEGORIES = profile_merge.ALL
 _CAT_LABELS = {
-    _CAT_KB: ('虚拟按键（键盘）', 'Virtual keys (keyboard)'),
-    _CAT_GP: ('虚拟按键（手柄）', 'Virtual keys (gamepad)'),
-    _CAT_VOICE: ('语音指令', 'Voice commands'),
-    _CAT_REMAP: ('键盘辅助输入', 'Keyboard Assist'),
-    _CAT_PAD: ('手柄辅助输入', 'Gamepad Assist'),
+    _CAT_KB: ('鼠标辅助 · 键盘按键', 'Mouse · keyboard keys'),
+    _CAT_GP: ('鼠标辅助 · 手柄按键', 'Mouse · gamepad keys'),
+    _CAT_VOICE: ('语音辅助', 'Voice'),
+    _CAT_REMAP: ('键盘辅助', 'Keyboard Assist'),
+    _CAT_PAD: ('手柄辅助', 'Gamepad Assist'),
     _CAT_CAM: ('摄像头辅助', 'Camera Assist'),
-    _CAT_GLOBAL: ('全局参数', 'Global settings'),
+    _CAT_GLOBAL: ('全局', 'Global'),
 }
 # 详情页分类: 和编辑工具栏「你的硬件是」一致
-_DETAIL_TABS = (('mouse', ('鼠标+语音', 'Mouse + Voice')), ('remap', ('键盘辅助', 'Keyboard')),
-                ('pad', ('手柄辅助', 'Gamepad')), ('cam', ('摄像头辅助', 'Camera')),
-                ('global', ('全局参数', 'Global')))
+_DETAIL_TABS = (('mouse', ('鼠标辅助', 'Mouse')), ('voice', ('语音辅助', 'Voice')),
+                ('remap', ('键盘辅助', 'Keyboard')), ('pad', ('手柄辅助', 'Gamepad')),
+                ('cam', ('摄像头辅助', 'Camera')), ('global', ('全局', 'Global')))
 
 
 def _cat_label(cat: str) -> str:
@@ -613,7 +613,7 @@ def _merge_profiles(src: dict, dst: dict, categories: set, mode: str) -> dict:
 
 
 class _ProfileCopyDialog(QDialog):
-    """方案复制弹窗 — 左:复制内容 (4 类 checkbox + 全部) / 右:目标 (新建 or 已有 + 模式)"""
+    """方案复制弹窗 — 左:复制内容 (按工具栏分组的 7 个 checkbox + 全部) / 右:目标 (新建 or 已有 + 模式)"""
 
     def __init__(self, src_name: str, all_profiles: list, parent=None):
         super().__init__(parent)
@@ -754,13 +754,13 @@ class _ProfileCopyDialog(QDialog):
         left.addStretch()
         # 底对齐的提示 (用 1/2/3/4 序号代替 ⓘ)
         hint = QLabel(ui_text(
-            "1. 手柄辅助输入、摄像头辅助、全局参数总是整套覆盖\n\n"
+            "1. 手柄辅助、摄像头辅助、全局总是整套覆盖\n\n"
             "2. 追加的按键按原位置贴入，可能与已有按键重叠，需要时手动拖开\n\n"
-            "3. 追加时中心轮盘不动；键盘映射只补目标还没映射的键，区域只补还没分区的键\n\n"
+            "3. 追加时中心轮盘不动；键盘映射只补目标还没映射的键，区域只补还没分区的键；语音V2 只补目标还没配的口令\n\n"
             "4. 用到的宏会一起复制；目标里有同名但内容不同的宏时，复制过去的改名为 _2、_3",
             "1. Gamepad Assist, Camera Assist and global settings always replace\n\n"
             "2. Appended keys keep their positions; drag apart if they overlap\n\n"
-            "3. Append keeps the target's wheel; mappings and zones only add unused keys\n\n"
+            "3. Append keeps the target's wheel; mappings, zones and Voice V2 phrases only add what the target lacks\n\n"
             "4. Macros in use come along; a clashing name gets _2, _3"
         ))
         hint.setFont(_make_font(fn, 13))
@@ -1111,7 +1111,7 @@ class _ProfileDetailPanel(QFrame):
         hdr.addWidget(self._apply_btn)
         v.addLayout(hdr)
 
-        # tab 按钮行 (4 个等宽)
+        # tab 按钮行 (6 个等宽, 与编辑工具栏「你的硬件是」+ 全局一致)
         tab_row = QHBoxLayout()
         tab_row.setSpacing(6)
         self._tab_btns: dict = {}
@@ -1128,7 +1128,7 @@ class _ProfileDetailPanel(QFrame):
         self._segments = segmented_row(tab_row, self._tab_btns)
         v.addLayout(tab_row)
 
-        # stacked 详情 (4 页, 每页一个 QScrollArea)
+        # stacked 详情 (每个 tab 一页, 每页一个 QScrollArea)
         from PyQt6.QtWidgets import QStackedWidget, QScrollArea
         self._stack = QStackedWidget()
         self._stack.setStyleSheet("background: transparent;")
@@ -1173,6 +1173,7 @@ class _ProfileDetailPanel(QFrame):
                                 else ui_text("应用此方案", "Apply Profile"))
         # 重渲染所有页
         self._render_mouse_page()
+        self._render_voice_page()
         self._render_remap_page()
         self._render_pad_page()
         self._render_cam_page()
@@ -1182,7 +1183,7 @@ class _ProfileDetailPanel(QFrame):
         self._stack.setCurrentIndex(0)
         self._refresh_tab_styles()
 
-    # ── 4 个页面渲染 ──
+    # ── 各页渲染 ──
 
     def _clear_layout(self, layout):
         while layout.count():
@@ -1298,37 +1299,77 @@ class _ProfileDetailPanel(QFrame):
                 lay.addWidget(_make_kv_label("LT", lt))
                 lay.addWidget(_make_kv_label("RT", rt))
 
-    def _render_voice_sections(self, lay):
+    def _render_voice_page(self):
+        """语音辅助: the version in use (语音 / 语音V2) first; the other one only as a one-line note."""
+        lay = self._page_layout('voice')
         cfg = self._cur_cfg
+        from core import voice_library as vl
+        v2 = vl.voice_mode(cfg) == 'v2'
         cmds = cfg.get('voice_commands', []) or []
-        lay.addSpacing(8)
-        lay.addWidget(_make_section_header(ui_text("语音", "Voice"), -1))
-        lay.addWidget(_make_kv_label(ui_text("启用", "Enabled"),
-                                     ui_text("开", "On") if cfg.get('voice_enabled') else ui_text("关", "Off")))
-        lay.addWidget(_make_kv_label(ui_text("语言", "Language"), cfg.get('voice_language') or "zh-CN"))
+        lay.addWidget(_make_section_header(ui_text("设置", "Settings"), -1))
+        lay.addWidget(_make_kv_label(ui_text("当前使用", "In use"),
+                                     ui_text("语音V2（推荐）", "Voice V2 (recommended)") if v2 else ui_text("语音", "Voice")))
         lay.addWidget(_make_kv_label(
-            ui_text("自动启动", "Auto Start"),
+            ui_text("运行时启用", "Enable on run"),
             ui_text("是", "Yes") if cfg.get('voice_auto_start', True) else ui_text("否", "No")))
+        if v2:
+            self._render_voice2_sections(lay, cfg, vl)
+            if cmds:
+                lay.addSpacing(8)
+                self._empty(lay, ui_text(f"  语音（另一个版本）里还有 {len(cmds)} 条指令，当前没有使用",
+                                         f"  Voice (the other version) still has {len(cmds)} commands, not in use"))
+            lay.addStretch()
+            return
+        lay.addWidget(_make_kv_label(ui_text("识别语言", "Language"), cfg.get('voice_language') or "zh-CN"))
         lay.addWidget(_make_kv_label(ui_text("麦克风", "Microphone"),
                                      cfg.get('voice_mic_device') or ui_text("默认", "Default")))
         lay.addSpacing(8)
         lay.addWidget(_make_section_header(ui_text("语音指令", "Voice Commands"), len(cmds)))
-        if cmds:
-            for c in cmds[:50]:
-                phrase = c.get('phrase', '')
-                keys = c.get('keys', '')
-                act = c.get('action', 'click')
-                lay.addWidget(_make_kv_label(f'"{phrase}"', f"→ {keys}  [{act}]"))
-            if len(cmds) > 50:
-                more = QLabel(ui_text(f"  ...还有 {len(cmds) - 50} 条", f"  ...{len(cmds) - 50} more"))
-                more.setStyleSheet("color: #888; background: transparent;")
-                lay.addWidget(more)
-        else:
-            empty = QLabel(ui_text("  (未配置)", "  (not configured)"))
-            empty.setStyleSheet("color: #666; background: transparent;")
-            lay.addWidget(empty)
+        if not cmds:
+            self._empty(lay, ui_text("  (未配置)", "  (not configured)"))
+        from views.voice2_dialogs import binding_text
+        for c in cmds[:50]:
+            lay.addWidget(_make_kv_label(f'"{c.get("phrase", "")}"', binding_text(c.get('keys', ''), c.get('action', 'click'))))
+        if len(cmds) > 50:
+            self._empty(lay, ui_text(f"  ...还有 {len(cmds) - 50} 条", f"  ...{len(cmds) - 50} more"))
+        mapped = sum(1 for b in vl.bindings(cfg).values() if vl.is_mapped(b))
+        if mapped:
+            lay.addSpacing(8)
+            self._empty(lay, ui_text(f"  语音V2 里还有 {mapped} 句口令，当前没有使用",
+                                     f"  Voice V2 still has {mapped} phrases, not in use"))
+        lay.addStretch()
 
-    # ── 鼠标+语音 / 键盘辅助 / 手柄辅助 / 摄像头辅助 ──
+    def _render_voice2_sections(self, lay, cfg, vl):
+        """语音V2 口令: 口令文字 → 按键 · 动作; 录音不在这台电脑上的标「待补录」。"""
+        from views.voice2_dialogs import binding_text
+        try:
+            lib = vl.load()
+        except Exception:
+            lib = {'entries': []}
+        known = vl.phrases_of(cfg)
+        rows = []
+        for eid, b in vl.bindings(cfg).items():
+            if not vl.is_mapped(b):
+                continue
+            e = vl.entry_for(lib, eid, known)
+            word = (e or known.get(eid) or {}).get('text') or ui_text('（未知口令）', '(unknown phrase)')
+            lang = (e or known.get(eid) or {}).get('lang', 'zh')
+            rows.append((word, lang, binding_text(b.get('keys'), b.get('action', 'click'), b.get('hold')), e is None))
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("语音V2 口令", "Voice V2 phrases"), len(rows)))
+        if not rows:
+            self._empty(lay, ui_text("  (未配置)", "  (not configured)"))
+        for word, lang, what, missing in rows[:60]:
+            tag = '' if lang == 'zh' else '  EN'
+            if missing:
+                lay.addWidget(_make_kv_label(f'"{word}"{tag}', what + ui_text('  · 待补录', '  · needs recording'),
+                                             value_color=C_AMBER))
+            else:
+                lay.addWidget(_make_kv_label(f'"{word}"{tag}', what))
+        if len(rows) > 60:
+            self._empty(lay, ui_text(f"  ...还有 {len(rows) - 60} 句", f"  ...{len(rows) - 60} more"))
+
+    # ── 鼠标辅助 / 语音辅助 / 键盘辅助 / 手柄辅助 / 摄像头辅助 / 全局 ──
     def _empty(self, lay, text=None):
         empty = QLabel(text or ui_text("  (无)", "  (none)"))
         empty.setStyleSheet("color: #666; background: transparent;")
@@ -1339,18 +1380,6 @@ class _ProfileDetailPanel(QFrame):
         lay = self._page_layout('mouse')
         self._render_kb_sections(lay)
         self._render_gp_sections(lay)
-        self._render_voice_sections(lay)
-        macros = self._cur_cfg.get('xmacros', []) or []
-        lay.addSpacing(8)
-        lay.addWidget(_make_section_header(ui_text("宏（各种输入方式共用）", "Macros (shared)"), len(macros)))
-        if not macros:
-            self._empty(lay)
-        for m in macros[:20]:
-            steps = len(m.get('steps', []))
-            lay.addWidget(_make_kv_label(m.get('name') or ui_text('(未命名)', '(unnamed)'),
-                                         ui_text(f"{steps} 步", f"{steps} steps")))
-        if len(macros) > 20:
-            self._empty(lay, ui_text(f"  ...还有 {len(macros) - 20} 个", f"  ...{len(macros) - 20} more"))
         lay.addStretch()
 
     def _render_remap_page(self):
@@ -1517,6 +1546,17 @@ class _ProfileDetailPanel(QFrame):
                         label, ui_text(f"底色 {fill} / {int(round(float(scale) * 100))}%",
                                        f"Fill {fill} / {int(round(float(scale) * 100))}%"),
                         value_color=fill if fill.startswith('#') else "#E0E0E0"))
+        macros = cfg.get('xmacros', []) or []
+        lay.addSpacing(8)
+        lay.addWidget(_make_section_header(ui_text("宏（各种输入方式共用）", "Macros (shared)"), len(macros)))
+        if not macros:
+            self._empty(lay)
+        for m in macros[:20]:
+            steps = len(m.get('steps', []))
+            lay.addWidget(_make_kv_label(m.get('name') or ui_text('(未命名)', '(unnamed)'),
+                                         ui_text(f"{steps} 步", f"{steps} steps")))
+        if len(macros) > 20:
+            self._empty(lay, ui_text(f"  ...还有 {len(macros) - 20} 个", f"  ...{len(macros) - 20} more"))
         lay.addStretch()
 
 
@@ -1657,6 +1697,7 @@ class ProfileManagerDialog(QDialog):
     """方案管理弹窗 — 对齐原版 Tkinter 布局"""
 
     profile_switched = pyqtSignal(str)
+    profile_renamed = pyqtSignal(str, str)     # old, new
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1998,6 +2039,7 @@ class ProfileManagerDialog(QDialog):
             new_name = dlg.result_text()
             if new_name and new_name != old_name:
                 if rename_profile(old_name, new_name):
+                    self.profile_renamed.emit(old_name, new_name)
                     self._refresh()
                 else:
                     _StyledMessageDialog(t("dialog.error"), t("profile.error_rename_exists"), self).exec()
@@ -2025,8 +2067,24 @@ class ProfileManagerDialog(QDialog):
             self._viewed_name = new_name
             self.profile_switched.emit(new_name)
             self._refresh()
+            self._tell_pending_voice(new_name)
         else:
             _StyledMessageDialog(t("dialog.error"), t("profile.error_import_invalid"), self).exec()
+
+    def _tell_pending_voice(self, name):
+        """Imported profile maps 语音V2 phrases with no recordings here: say which, and how to fix it."""
+        from core.config_manager import pending_voice_phrases
+        waiting = pending_voice_phrases(name)
+        if not waiting:
+            return
+        words = '、'.join(p['text'] for p in waiting[:8]) + (ui_text(' 等', ' …') if len(waiting) > 8 else '')
+        _StyledMessageDialog(ui_text('语音口令待补录', 'Voice phrases need recording'), ui_text(
+            f'方案「{name}」用到 {len(waiting)} 句语音V2口令，本机还没有它们的录音：\n{words}\n\n'
+            f'按键设置已经导入。请在「语音映射」里选中标着「待补录」的口令点「补录」录 3 遍；'
+            f'或者先在「语音库」里导入原来那台电脑导出的语音库，就不用重录。',
+            f'Profile "{name}" maps {len(waiting)} Voice V2 phrases with no recordings on this computer:\n{words}\n\n'
+            f'Their keys were imported. In Voice Mapping, pick each phrase marked "Needs recording" and press Record '
+            f'(3 takes), or first import the voice library exported on the other computer.'), self).exec()
 
     def _on_pack_all(self):
         """打包全部配置: 让用户选保存位置, 把所有方案 + 全局设置打成一个 zip。"""
@@ -2046,7 +2104,8 @@ class ProfileManagerDialog(QDialog):
             _StyledMessageDialog(t("dialog.error"), ui_text(f'打包失败：{e}', f'Packing failed: {e}'), self).exec()
             return
         _StyledMessageDialog(t("dialog.success"),
-                             ui_text(f'已打包 {count} 个方案和全局设置：\n{path}', f'Packed {count} profiles and global settings:\n{path}'),
+                             ui_text(f'已打包 {count} 个方案和全局设置（含语音库）：\n{path}',
+                                     f'Packed {count} profiles and global settings (with the voice library):\n{path}'),
                              self).exec()
 
     def _on_import_pack(self):
@@ -2065,7 +2124,8 @@ class ProfileManagerDialog(QDialog):
         names = '、'.join(info['profiles'][:6]) + (ui_text(f' 等 {len(info["profiles"])} 个', f' and more ({len(info["profiles"])})')
                                                   if len(info['profiles']) > 6 else '')
         message = ui_text(f'包里有 {len(info["profiles"])} 个方案：{names}\n同名方案会被替换，其他方案保留；'
-                          f'快捷键、摄像头手势和录制等全局设置也会换成包里的。\n导入前会自动备份现在的配置。',
+                          f'快捷键、摄像头手势和录制等全局设置也会换成包里的；'
+                          f'语音库里的口令会合并进来（本机已有的保留）。\n导入前会自动备份现在的配置。',
                           f'{len(info["profiles"])} profiles. Same-name profiles and global settings are replaced; '
                           f'the current settings are backed up first.')
         if _StyledConfirmDialog(ui_text('导入配置包', 'Import pack'), message, self).exec() != QDialog.DialogCode.Accepted:
@@ -2077,8 +2137,11 @@ class ProfileManagerDialog(QDialog):
             return
         self.profile_switched.emit(get_active_profile_name())          # 重新加载当前方案
         self._refresh()
+        voice = result.get('voice') or {}
+        voice_note = ui_text(f'\n语音库新增 {voice["added"]} 句口令。', f'\nVoice library: {voice["added"]} phrases added.') \
+            if voice.get('added') else ''
         _StyledMessageDialog(t("dialog.success"),
-                             ui_text(f'已导入 {result["profiles"]} 个方案和全局设置。快捷键等部分设置重启蛋挞后生效。\n'
+                             ui_text(f'已导入 {result["profiles"]} 个方案和全局设置。快捷键等部分设置重启蛋挞后生效。{voice_note}\n'
                                      f'之前的配置备份在：\n{result["backup"]}',
                                      f'Imported {result["profiles"]} profiles. Some settings apply after a restart.\n'
                                      f'Backup: {result["backup"]}'), self).exec()

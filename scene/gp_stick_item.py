@@ -175,6 +175,10 @@ class GpStickItem(QGraphicsObject):
 
     # ── 绘制 ──
 
+    def theme_color(self) -> QColor:
+        """选中 / 配置刷发光用的主题色: 手柄组边框色。"""
+        return QColor(button_theme.gamepad()['border'])
+
     def paint(self, painter: QPainter, option, widget=None):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         cx, cy, r = self.circle_geom()

@@ -23,7 +23,10 @@
       "entry_tip": "添加方案切换按钮，在运行中切换方案",
       "name": "快捷切换",
       "title": "快捷切换设置",
-      "shared_hint": "所有方案共用此按钮，切换后仍保留。",
+      "shared_hint": "这个按钮在它的目标方案里共用，名称和触发设置改一处全部生效；位置和大小每个方案单独保存。",
+      "delete_confirm_title": "删除方案切换按钮？",
+      "delete_confirm_msg": "「{name}」是共享按钮，删除后所有方案里的它都会消失（目前出现在：{profiles}）。不能撤销。",
+      "delete_confirm_all": "所有方案",
       "hover_hint": "悬停触发一次，离开后再次移入才会再触发。",
       "fixed": "固定方案",
       "cycle": "方案轮切",
@@ -274,6 +277,15 @@
     "delete": "删除",
     "save": "保存",
     "copy": "复制按钮",
+    "copy_button": "复制按钮",
+    "copy_config": "复制配置",
+    "copy_config_tip": "把按钮的名称和动作刷到其他按钮上（像格式刷）",
+    "click_repeat": "连点",
+    "click_repeat_tip": "打开后，按住这个鼠标键期间会按设定间隔反复点击；关闭时按住就是一直按住。",
+    "click_repeat_every": "每隔",
+    "click_repeat_ms_click": "ms 点一次 ·",
+    "click_repeat_hold": "每次按住",
+    "click_repeat_ms": "ms",
     "tip": "点击右侧按键添加到输入框 ｜ 名称框可直接输入 ｜ Backspace 删除",
     "center_band_title": "⊕ 回中带",
     "center_band_desc": "鼠标一旦接触到回中带，会立刻回中",
@@ -348,7 +360,8 @@
     "gp_button_created": "✓ 手柄键已创建",
     "gp_stick_created": "✓ 摇杆已创建",
     "gp_wheel_created": "✓ 方向盘已创建",
-    "copy_success": "✓ 复制成功"
+    "copy_success": "✓ 复制成功",
+    "wheel_cleared": "✓ 轮盘已清空"
   },
   "canvas": {
     "center_band_label": "⊕\n回中带",
@@ -388,6 +401,9 @@
     "cancel": "取消",
     "reset_sectors": "重置八方向键",
     "reset_sectors_dual": "重置内外八方向键",
+    "clear_wheel": "清空轮盘",
+    "clear_confirm_title": "清空轮盘？",
+    "clear_confirm_msg": "将清空轮盘上的所有方向和圆环（内八向、外八向、中心环、中二环），包括它们的名称、悬停 / 点击 / 滚轮 / 侧键动作和延迟设置，变成空白轮盘。轮盘样式不变。清空后不能撤销。",
     "ring_mode_whole": "整环",
     "ring_mode_half_h": "上下",
     "ring_mode_half_v": "左右",
@@ -470,6 +486,20 @@
     "eight_way": "八方向锁定 (适合老式 RPG)",
     "section_params": "摇杆参数",
     "section_mouse": "鼠标其它按键 (摇杆激活时触发)",
+    "section_activation": "激活方式 · 摇杆什么时候开始工作",
+    "activation_hint": "这里只决定摇杆何时开始工作；开始工作后按哪些键，在下面「激活后的输出」里设置。",
+    "activation_hover": "悬停进入",
+    "activation_hold": "按住按键",
+    "activation_hover_desc": "鼠标一进圆圈就开始工作，光标会被拉到圆心。",
+    "activation_hold_desc": "只有在圆圈里按住下面这个键再拖动才工作，松开立即停；不按时鼠标在圈里随便动都没事。圆心固定，按下的位置就是方向。",
+    "activation_keys": "按住的键",
+    "activation_keys_hint": "点这一栏，再从右侧选键。可选键盘键或鼠标左 / 右 / 中 / 侧键，组合键要全部按住。键盘键也会照常发给游戏，推荐用鼠标键。",
+    "activation_only_holdable": "这里只能选能按住的键：键盘键或鼠标左 / 右 / 中 / 侧键。",
+    "confine_cursor": "按住时光标不出圈",
+    "confine_cursor_hint": "拖到圆圈边缘时光标停在边上，方向保持不变；松开按键就恢复自由。",
+    "section_output": "激活后的输出",
+    "release_hold_note": "按住按键模式下，松开按键就释放，不看距离。",
+    "field_taken": "已用作激活键，只管拖动",
     "mouse_hint": "摇杆 active 时, 鼠标的左/右/中/侧键/滚轮可作为额外触发源, 输出手柄按键或宏。点击下方字段聚焦, 再点右侧面板的按键/宏写入。",
     "lclick": "左键",
     "rclick": "右键",
@@ -508,11 +538,12 @@
     "command_triggered": "语音触发: {phrase}"
   },
   "voice_dialog": {
-    "title": "语音指令设置",
+    "title": "语音映射",
     "tip": "添加语音指令，运行模式下说出指令即可触发按键",
     "language": "识别语言",
     "phrase": "语音指令",
     "phrase_placeholder": "说出的指令词",
+    "short_phrase_hint": "口令太短（单个字）容易被别的声音冒充，比如「土」会被当成「图」。单字口令要等说完才触发，会慢一点。建议用 2～4 个字。",
     "keys": "触发按键",
     "action": "动作",
     "action_click": "点击",
@@ -684,7 +715,7 @@
     "edit_hint": "双击编辑｜可拖动｜右下角缩放"
   },
   "run_bubble": {
-    "tip": "左键 · 工具栏显隐\n右键 · 按键显隐 (F7)\n中键 · 停止运行\n拖动 · 移动位置",
+    "tip": "左键 · 展开工具栏\n右键 · 按键显隐 (F7)\n中键 · 停止运行\n拖动 · 移动位置",
     "fallback": "蛋挞"
   },
   "gp_install_msg": {
@@ -724,5 +755,28 @@
     "unknown": "未知错误: {error}",
     "source_run": "源码运行环境不能就地更新，请运行打包后的蛋挞",
     "launch_failed": "启动升级器失败: {error}"
+  },
+  "config_brush": {
+    "title": "配置刷",
+    "close": "关闭配置刷",
+    "minimize": "最小化",
+    "restore": "展开",
+    "hint": "把列表里的配置拖到按钮上松手；或点右侧刷子，再连续点按钮。再点刷子、按 Esc 或点右键退出刷子。会覆盖目标按钮的名称和动作。",
+    "brush_tip": "点亮后连续点按钮，把这份配置刷上去",
+    "no_actions": "（无动作）",
+    "unnamed": "（未命名）",
+    "armed": "刷子：{name}。点按钮刷上去，Esc / 右键退出",
+    "painted": "已刷上「{name}」",
+    "undone": "已撤销",
+    "undo": "撤销",
+    "undo_n": "撤销（{n}）"
+  },
+  "selection": {
+    "tip_one": "已选中「{name}」",
+    "tip_wheel": "已选中 中心轮盘",
+    "tip_many": "已选中 {n} 个",
+    "tip_help": "按住 Ctrl 可以多选和框选 · Esc 取消",
+    "unnamed": "未命名按钮",
+    "count": "已选 {n} 个"
   }
 }

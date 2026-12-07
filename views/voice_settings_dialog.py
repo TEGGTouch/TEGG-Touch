@@ -14,7 +14,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QSize, QTimer
 from PyQt6.QtGui import QFont, QColor, QPainter, QPen, QBrush
 
 from core.i18n import t, get_font, get_lang
-from views.ui_components import SMALL_RADIUS, RECESSED_BG, VOICE_ACCENT, segmented_row
+from views.ui_components import SMALL_RADIUS, RECESSED_BG, VOICE_ACCENT, segmented_row, ui_text
 from core.constants import (
     VOICE_SAMPLE_RATE, GP_LABEL_TO_KEY, GP_KEY_PREFIX, APP_PREFIX,
 )
@@ -106,6 +106,7 @@ class _CheckToggle(QWidget):
         lbl.setStyleSheet("color: #CCC; background: transparent;")
         lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         lay.addWidget(lbl)
+        self._lbl = lbl
 
         self._update_style()
 
@@ -553,6 +554,8 @@ class VoiceSettingsDialog(QDialog):
     WIN_W = 1280
     WIN_H = 820
     COL3_W = WIN_W - PADDING * 2 - COL1_W - COL2_W - GUTTER * 2 - 2  # = 538
+    SHOW_RECOGNITION = False    # 识别设置行 (语音V2 的映射弹窗用它放说明和环境音)
+    DELETE_IN_FOOTER = False    # 删除: 旧版在编辑列底部 (同语音V2「从库中删除」); V2 把它改成底栏「清除按键」
 
     def __init__(self, voice_commands=None, voice_language=None, voice_mic_device=None, parent=None, xmacros=None, voice_auto_start=True, voice_chunk_size=None, apps=None, recenter_targets=None):
         super().__init__(parent)
@@ -585,9 +588,27 @@ class VoiceSettingsDialog(QDialog):
         _detect_icon_font()
         self._init_ui()
         from views.ui_components import finish_dialog
-        finish_dialog(self, (1280, 820), actions=[t("voice_dialog.add_command"), t("voice_dialog.copy"), t("voice_dialog.delete_command"), t("voice_dialog.save")], columns=True, guidance=('① 选择指令 → ② 修改口令与行为 → ③ 测试指令 → ④ 保存', '1 Select a command → 2 Edit phrase and behavior → 3 Test → 4 Save'), scope=self._editor_form, scope_actions=[t("voice_dialog.copy"), t("voice_dialog.delete_command"), t("voice_dialog.save")], accent=VOICE_ACCENT)
+        delete = [t("voice_dialog.delete_command")] if self.DELETE_IN_FOOTER else []
+        finish_dialog(self, (1280, 820), actions=[t("voice_dialog.add_command"), t("voice_dialog.copy")] + delete + [t("voice_dialog.save")], columns=True, guidance=('① 选择指令 → ② 修改口令与行为 → ③ 保存 → 工具栏「测试」里试说', '1 Select a command → 2 Edit phrase and behavior → 3 Save → try it with Test on the toolbar'), scope=self._editor_form, scope_actions=[t("voice_dialog.copy")] + delete + [t("voice_dialog.save")], accent=VOICE_ACCENT)
+        self._mount_enable_toggle()
         self._load_commands()
         self._center_on_screen()
+
+    def _mount_enable_toggle(self):
+        """底栏右侧「运行时启用语音」(本方案), 与手柄 / 摄像头辅助同款, 紧挨第一个按钮; 保存时写入。"""
+        fn = get_font()
+        self._auto_start_cb = _CheckToggle(t("voice_dialog.auto_start"), fn, checked=self._auto_start,
+                                           accent=C_GREEN)
+        self._auto_start_cb._box.setFixedSize(18, 18)
+        self._auto_start_cb._lbl.setFont(_make_font(fn, 14, bold=True))
+        self._auto_start_cb._lbl.setStyleSheet("color: #E0E0E0; background: transparent;")
+        footer = getattr(self, '_ui_footer', None)
+        actions = getattr(self, '_ui_actions', [])
+        if footer is None or footer.layout() is None or not actions:
+            return
+        index = footer.layout().indexOf(actions[0])
+        footer.layout().insertWidget(index, self._auto_start_cb)
+        footer.layout().insertSpacing(index + 1, 12)
 
     def _init_ui(self):
         fn = get_font()
@@ -658,8 +679,38 @@ class VoiceSettingsDialog(QDialog):
         controls_col.setContentsMargins(0, 0, 0, 0)
         controls_col.addWidget(section_heading("识别设置", "Recognition settings"))
         recognition.addWidget(controls, 1)
+        # 2026-12-05: 识别设置 (麦克风 / 运行时启用 / 识别延迟 / 识别语言) 挪到工具栏「测试」弹窗,
+        # 这里只编辑口令和按键; 控件照常创建 (get_result 读取保存值), 只是不显示
+        controls.setVisible(self.SHOW_RECOGNITION)
         self._recognition_layout = controls_col
         root.addLayout(recognition)
+        if not self.SHOW_RECOGNITION:
+            # 识别语言 (按方案保存, 和「测试」弹窗里的是同一个值), 右上角, 位置同语音V2 的录音语言
+            from views.voice2_dialogs import lang_switch
+            lang_row = QHBoxLayout()
+            lang_row.setSpacing(16)
+            notes = QVBoxLayout()
+            notes.setSpacing(4)
+            line1 = QLabel(ui_text('这个版本按你输入的文字自动判断读音，打字就能用。',
+                                   'This version works out the pronunciation from the text you type; typing is enough.'))
+            line1.setFont(_make_font(fn, 13))
+            line1.setStyleSheet("color: #DDD; background: transparent;")
+            notes.addWidget(line1)
+            line2 = QLabel(ui_text('发音不标准、口音或方言较重时可能认错；想认得更准，用「语音V2」录你自己的声音。',
+                                   'Non-standard pronunciation or a strong accent may be misheard; for better accuracy, '
+                                   'use Voice V2 with your own recordings.'))
+            line2.setFont(_make_font(fn, 12))
+            line2.setStyleSheet("color: #999; background: transparent;")
+            notes.addWidget(line2)
+            lang_row.addLayout(notes, 1)
+            lang_lbl = QLabel(t('voice_dialog.language'))
+            lang_lbl.setFont(_make_font(fn, 12))
+            lang_lbl.setStyleSheet("color: #CCC; background: transparent;")
+            lang_row.addWidget(lang_lbl)
+            self._lang_seg = lang_switch(fn, 'zh' if self._language.startswith('zh') else 'en',
+                                         self._on_lang_seg, width=180)
+            lang_row.addWidget(self._lang_seg)
+            root.addLayout(lang_row)
         root.addSpacing(12)
         # Col1
         col1 = self._build_col1_list(fn)
@@ -770,11 +821,6 @@ class VoiceSettingsDialog(QDialog):
         self._mic_lbl.setStyleSheet("color: #AAA; background: transparent;")
         mic_row.addWidget(self._mic_lbl)
         mic_row.addStretch()
-        # 运行时启用语音 — 右对齐到麦克风状态行, 字号与左侧一致 (省一行)
-        self._auto_start_cb = _CheckToggle(
-            t("voice_dialog.auto_start"), fn, checked=self._auto_start,
-            label_px=11, accent=C_GREEN)
-        mic_row.addWidget(self._auto_start_cb)
         col.addLayout(mic_row)
 
         self._mic_combo = QComboBox()
@@ -880,6 +926,18 @@ class VoiceSettingsDialog(QDialog):
     def _on_lang_combo_changed(self, idx):
         self._language = self._lang_combo.itemData(idx)
 
+    def _on_lang_seg(self, key):
+        """visible 识别语言 switch: same value as the (hidden) combo / the 测试 popup"""
+        self._language = 'zh-CN' if key == 'zh' else 'en'
+        self._lang_seg.set_selected(key)
+        combo = getattr(self, '_lang_combo', None)
+        if combo is not None:
+            i = combo.findData(self._language)
+            if i >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(i)
+                combo.blockSignals(False)
+
     # ── Col2: 当前选中指令编辑 ──
 
     def _build_col2_editor(self, fn):
@@ -923,6 +981,13 @@ class VoiceSettingsDialog(QDialog):
         """)
         self._phrase_edit.textChanged.connect(self._on_phrase_changed)
         form.addWidget(self._phrase_edit)
+        # 单字 / 很短的口令: 提醒容易误触、反应会慢一点 (引擎对它只认说完的完整结果)
+        self._short_phrase_hint = QLabel(t("voice_dialog.short_phrase_hint"))
+        self._short_phrase_hint.setFont(_make_font(fn, 13))
+        self._short_phrase_hint.setWordWrap(True)
+        self._short_phrase_hint.setStyleSheet("color: #F59E0B; background: transparent;")
+        self._short_phrase_hint.setVisible(False)
+        form.addWidget(self._short_phrase_hint)
 
         # 行为卡片 (上下两张, 选中绿框+「选中」tag, 操作包在卡内)
         self._cards = {}
@@ -998,16 +1063,22 @@ class VoiceSettingsDialog(QDialog):
         del_save_row = QHBoxLayout()
         del_save_row.setSpacing(8)
         del_btn = QPushButton(t("voice_dialog.delete_command"))
-        del_btn.setFixedHeight(40)
         del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        del_btn.setFont(_make_font(fn, 14))
-        del_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {C_CLOSE}; color: #FFF;
-                border: none; border-radius: 6px;
-            }}
-            QPushButton:hover {{ background: {C_CLOSE_H}; }}
-        """)
+        if self.DELETE_IN_FOOTER:
+            del_btn.setFixedHeight(40)
+            del_btn.setFont(_make_font(fn, 14))
+            del_btn.setStyleSheet(f"""
+                QPushButton {{
+                    background: {C_CLOSE}; color: #FFF;
+                    border: none; border-radius: 6px;
+                }}
+                QPushButton:hover {{ background: {C_CLOSE_H}; }}
+            """)
+        else:   # 指令区底部, 与语音V2「从库中删除」同款
+            del_btn.setFixedHeight(36)
+            del_btn.setFont(_make_font(fn, 13))
+            del_btn.setStyleSheet(f'QPushButton {{ background: transparent; color: #F87171; border: 1px solid {C_CLOSE}; '
+                                  f'border-radius: 6px; }} QPushButton:hover {{ background: {C_CLOSE_H}; color: #FFF; }}')
         del_btn.clicked.connect(self._on_delete_current)
         del_save_row.addWidget(del_btn, 1)
 
@@ -1792,6 +1863,8 @@ class VoiceSettingsDialog(QDialog):
             cmd['action'] = self._current_action
 
     def _on_phrase_changed(self, text):
+        from engine.voice_engine import is_short_phrase
+        self._short_phrase_hint.setVisible(is_short_phrase(text))
         if 0 <= self._current_idx < len(self._commands):
             self._commands[self._current_idx]['phrase'] = text.strip()
             self._refresh_current_list_item()

@@ -31,6 +31,7 @@ class ButtonData:
     wheeldown: str = ""
     xbutton1: str = ""
     xbutton2: str = ""
+    click_repeat: dict = field(default_factory=dict)   # 连点 {lclick: {interval, press}}, 见 core/click_repeat.py
 
     # 延迟配置 (悬停触发模式)
     hover_delay: int = 200         # ms, 0 = 立即触发
@@ -50,6 +51,7 @@ class ButtonData:
     # 快捷切换按钮: 每种输入独立保存 fixed/cycle 和有序方案列表。
     switch_id: str = ""
     profile_actions: dict = field(default_factory=dict)
+    home_profile: str = ""         # 方案切换按钮: 放它的方案 (它显示在目标方案 + 这个方案里)
 
     # MOBA 施法按钮: 施法键复用 hover 字段; 锁定超时(ms) + 锁定时其他按钮亮度(%, 0=隐藏)
     moba_timeout: int = 5000
@@ -100,6 +102,7 @@ class ButtonData:
         if self.btn_type != 'profile_switch':
             d.pop('switch_id')
             d.pop('profile_actions')
+            d.pop('home_profile')
         else:
             from core.profile_switch import TRIGGER_FIELDS
             for key in TRIGGER_FIELDS:

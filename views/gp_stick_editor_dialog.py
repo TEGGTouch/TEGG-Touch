@@ -44,6 +44,7 @@ _C_HINT = "#888"
 _C_DEFAULT_TEXT = "#AAAAAA"     # "默认值: X%" 灰白色
 _C_MARK = "#CCCCCC"             # ▼ 三角 灰白色
 _C_MACRO = "#8B5CF6"
+_C_ACT_KEY = "#94A3B8"           # 激活键: 中性灰蓝, 和输出类字段的彩色标签区分开
 
 # 默认值 (跟 GamepadStickData 同步)
 _DEFAULT_DEAD_ZONE_PCT = 10
@@ -128,6 +129,7 @@ class GpStickEditorDialog(QDialog):
         self._item = item
         self.data = item.data
         self._focus_widget = None
+        self._field_labels = {}
         self._tag_inputs: dict[str, TagInput] = {}
         # 统一混合宏池 (xmacros) — 兼容旧 gp_macros (已在 config 加载时迁入)
         self._macros = list(xmacros) if xmacros else []
@@ -245,7 +247,23 @@ class GpStickEditorDialog(QDialog):
 
         # 摇杆 ID
         sc.addLayout(self._build_stick_id_row(fn))
+        sc.addSpacing(SECTION_SPACING + 6)
+
+        # ─── 激活方式: 摇杆什么时候开始工作 (和下面「激活后的输出」是两件事, 分开两块免得混淆) ───
+        sc.addWidget(self._separator())
         sc.addSpacing(SECTION_SPACING)
+        sc.addWidget(self._section_label(fn, t("gp_stick_editor.section_activation")))
+        sc.addSpacing(4)
+        sc.addWidget(self._hint_label(fn, t("gp_stick_editor.activation_hint")))
+        sc.addSpacing(8)
+        sc.addLayout(self._build_activation_row(fn))
+        sc.addSpacing(SECTION_SPACING + 6)
+
+        # ─── 激活后的输出 ───
+        sc.addWidget(self._separator())
+        sc.addSpacing(SECTION_SPACING)
+        sc.addWidget(self._section_label(fn, t("gp_stick_editor.section_output")))
+        sc.addSpacing(6)
 
         # 死区
         sc.addLayout(self._build_slider_section(
@@ -275,6 +293,9 @@ class GpStickEditorDialog(QDialog):
             hint=t("gp_stick_editor.release_threshold_hint"),
             accent=_C_BLUE,
         ))
+        self._release_hold_note = self._hint_label(fn, t("gp_stick_editor.release_hold_note"))
+        self._release_hold_note.setStyleSheet(f"color: {_C_ACT_KEY}; background: transparent;")
+        sc.addWidget(self._release_hold_note)
         sc.addSpacing(SECTION_SPACING)
 
         # 灵敏度 (仅 analog) ⇄ WASD 方向键 (仅 wasd), 按摇杆ID 切换显隐
@@ -291,11 +312,7 @@ class GpStickEditorDialog(QDialog):
         sc.addSpacing(SECTION_SPACING + 6)
 
         # 分隔线
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("background: #444; border: none;")
-        sep.setFixedHeight(1)
-        sc.addWidget(sep)
+        sc.addWidget(self._separator())
         sc.addSpacing(SECTION_SPACING)
 
         # ─── 鼠标其它按键 ───
@@ -329,8 +346,9 @@ class GpStickEditorDialog(QDialog):
 
         # 底部按钮 (Copy / Delete | Save) - 跟 button editor 一致
         outer.addLayout(self._build_bottom_buttons(fn))
-        # 初始按当前模式显隐 analog/wasd 字段区
+        # 初始按当前模式显隐 analog/wasd 字段区; 按激活方式同步激活键 / 释放阈值 / 被占用的鼠标字段
         self._on_mode_changed()
+        self._sync_activation()
         return outer
 
     def _build_analog_box(self, fn):
@@ -669,6 +687,16 @@ class GpStickEditorDialog(QDialog):
 
     def _insert_to_focused(self, tag: str):
         w = self._focus_widget
+        if w is not None and w is getattr(self, '_act_keys_input', None):
+            from core.held_keys import is_holdable
+            if not is_holdable(tag):
+                self._act_keys_error.setText(t("gp_stick_editor.activation_only_holdable"))
+                self._act_keys_error.show()
+                self._act_err_timer.start()          # 子定时器: 随对话框销毁, 不会在退出时悬空
+                return
+            self._act_keys_error.hide()
+            w.add_tag(tag)
+            return
         if w and isinstance(w, TagInput):
             w.add_tag(tag)
         else:
@@ -724,6 +752,109 @@ class GpStickEditorDialog(QDialog):
         # 切到/离开 WASD 模式 → 切换下方字段区显隐 (boxes 在 _build_left 末尾才建好)
         self._rb_wasd.toggled.connect(self._on_mode_changed)
         return col
+
+    # ── 激活方式 ──
+    def _build_activation_row(self, fn):
+        col = QVBoxLayout()
+        col.setSpacing(8)
+        row = QHBoxLayout()
+        self._act_group = QButtonGroup(self)
+        self._rb_hover = self._build_radio(fn, t("gp_stick_editor.activation_hover"))
+        self._rb_hold = self._build_radio(fn, t("gp_stick_editor.activation_hold"))
+        for rb in (self._rb_hover, self._rb_hold):
+            self._act_group.addButton(rb)
+        (self._rb_hold if getattr(self.data, 'activation', 'hover') == 'hold' else self._rb_hover).setChecked(True)
+        row.addWidget(self._rb_hover); row.addSpacing(16)
+        row.addWidget(self._rb_hold); row.addStretch()
+        self._act_segments = segmented_row(row)
+        col.addLayout(row)
+        self._act_mode_hint = self._hint_label(fn, '')
+        col.addWidget(self._act_mode_hint)
+
+        # 按住的键: 和输出字段同样的「点栏 + 右侧选键」, 但用中性灰标签, 一眼看出不是输出
+        self._act_keys_box = QWidget()
+        self._act_keys_box.setStyleSheet("background: transparent;")
+        box = QVBoxLayout(self._act_keys_box)
+        box.setContentsMargins(0, 4, 0, 0)
+        box.setSpacing(6)
+        krow = QHBoxLayout()
+        krow.setSpacing(0)
+        krow.addWidget(_ColorDot(_C_ACT_KEY))
+        klbl = QLabel(t("gp_stick_editor.activation_keys"))
+        klbl.setFont(_font(fn, 14))
+        klbl.setStyleSheet("color: #CCC; background: transparent;")
+        klbl.setFixedWidth(max(60, klbl.fontMetrics().horizontalAdvance(klbl.text()) + 8))
+        krow.addWidget(klbl)
+        krow.addSpacing(10)
+        self._act_keys_input = TagInput(getattr(self.data, 'activation_keys', '') or 'mouse:left',
+                                        accent_color=_C_ACT_KEY)
+        self._act_keys_input.focusChanged.connect(self._on_focus_changed)
+        self._act_keys_input.changed.connect(self._sync_activation)
+        krow.addWidget(self._act_keys_input, 1)
+        box.addLayout(krow)
+        box.addWidget(self._hint_label(fn, t("gp_stick_editor.activation_keys_hint")))
+        self._act_keys_error = self._hint_label(fn, '')
+        self._act_keys_error.setStyleSheet("color: #F87171; background: transparent;")
+        self._act_keys_error.hide()
+        box.addWidget(self._act_keys_error)
+        self._act_err_timer = QTimer(self)
+        self._act_err_timer.setSingleShot(True)
+        self._act_err_timer.setInterval(3000)
+        self._act_err_timer.timeout.connect(self._act_keys_error.hide)
+        box.addSpacing(4)
+        self._confine_chk = self._build_check(fn, t("gp_stick_editor.confine_cursor"))
+        self._confine_chk.setChecked(bool(getattr(self.data, 'confine_cursor', True)))
+        box.addWidget(self._confine_chk)
+        box.addWidget(self._hint_label(fn, t("gp_stick_editor.confine_cursor_hint")))
+        col.addWidget(self._act_keys_box)
+
+        # clicked 而不是 toggled: toggled 在对话框销毁、按钮组逐个删除时也会发, 回调碰到已删控件会崩
+        self._rb_hover.clicked.connect(self._on_activation_changed)
+        self._rb_hold.clicked.connect(self._on_activation_changed)
+        return col
+
+    def _on_activation_changed(self, *_):
+        if self._rb_hold.isChecked() and not self._act_keys_input.get_value():
+            self._act_keys_input.set_value('mouse:left')         # 切到按住按键时给个能直接用的默认
+        self._sync_activation()
+
+    def _sync_activation(self, *_):
+        """激活方式变化: 显隐「按住的键」; 按住模式下释放阈值不起作用 (松开按键才释放);
+        用作激活键的鼠标键对应的「鼠标其它按键」字段置灰 (它只管拖动)。"""
+        if not hasattr(self, '_tag_inputs') or not hasattr(self, '_rb_hold'):
+            return
+        hold = self._rb_hold.isChecked()
+        self._act_keys_box.setVisible(hold)
+        self._act_mode_hint.setText(t("gp_stick_editor.activation_hold_desc" if hold
+                                      else "gp_stick_editor.activation_hover_desc"))
+        if hasattr(self, '_release_slider'):
+            self._release_slider.setEnabled(not hold)
+            self._release_hold_note.setVisible(hold)
+        from core.held_keys import mouse_fields
+        taken = mouse_fields(self._act_keys_input.get_value()) if hold else set()
+        for fname in ('lclick', 'rclick', 'mclick', 'xbutton1', 'xbutton2'):
+            ti = self._tag_inputs.get(fname)
+            if ti is None:
+                continue
+            ti.setEnabled(fname not in taken)
+            ti.setToolTip(t("gp_stick_editor.field_taken") if fname in taken else '')
+            lbl = self._field_labels.get(fname)
+            if lbl is not None:
+                lbl.setStyleSheet(f"color: {'#666' if fname in taken else '#CCC'}; background: transparent;")
+
+    def _separator(self):
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("background: #444; border: none;")
+        sep.setFixedHeight(1)
+        return sep
+
+    def _hint_label(self, fn, text):
+        lbl = QLabel(text)
+        lbl.setFont(_font(fn, 11))
+        lbl.setStyleSheet(f"color: {_C_HINT}; background: transparent;")
+        lbl.setWordWrap(True)
+        return lbl
 
     def _build_sensitivity_row(self, fn):
         col = QVBoxLayout()
@@ -823,6 +954,7 @@ class GpStickEditorDialog(QDialog):
         lbl.setStyleSheet("color: #CCC; background: transparent;")
         lbl.setFixedWidth(max(60, max(lbl.fontMetrics().horizontalAdvance(t('gp_stick_editor.' + key))
                                       for key in self._FIELD_LABEL_KEYS) + 2))
+        self._field_labels[field_name] = lbl
         row.addWidget(lbl)
         row.addSpacing(10)
         ti = TagInput(getattr(self.data, field_name, '') or '', accent_color=accent)
@@ -962,6 +1094,9 @@ class GpStickEditorDialog(QDialog):
         self.data.eight_way = bool(self._eight_chk.isChecked())
         for fname, ti in self._tag_inputs.items():
             setattr(self.data, fname, ti.get_value())
+        self.data.activation = 'hold' if self._rb_hold.isChecked() else 'hover'
+        self.data.confine_cursor = bool(self._confine_chk.isChecked())
+        self.data.activation_keys = self._act_keys_input.get_value() or 'mouse:left'
 
     # ── 定位 + 拖拽 ──
 

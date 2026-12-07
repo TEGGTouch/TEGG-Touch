@@ -27,14 +27,19 @@ from core.mcp_window import UAC_NOTE
 # Version of the tool interface. Bump when a tool is added or removed or its arguments / results change
 # in a way an AI must know about. get_status reports it; the skill's metadata says which one it was written for.
 #   1 — 32 tools: settings, screenshot, undo, launch / show / minimize the window, batch add of keys / voice
-MCP_API = 1
+#   2 — 36 tools (0.6.1): 语音V2 — list_voice_phrases, set_voice_mode, map_voice_phrases, unmap_voice_phrase;
+#       the voice note follows 运行时启用语音 (voice_auto_start); describe_profile has voice / voice2
+MCP_API = 2
 BATCH_MAX = 50
 
 PROFILE = {"type": "string", "description": "方案名；省略 = 当前方案"}
 BINDINGS = {"type": "object", "description": "触发方式 → 动作，如 {\"hover\": \"w\", \"lclick\": \"space\"}。"
             "可用字段: hover, lclick, rclick, mclick, wheelup, wheeldown, xbutton1, xbutton2, "
             "hover_delay, hover_release_delay, hover_mode, hover_toggle, hover_toggle_delay, hover_toggle_release_delay, "
-            "hover_repeat_interval, hover_toggle_repeat_interval（毫秒）, recenter_target。动作写法见 action_syntax",
+            "hover_repeat_interval, hover_toggle_repeat_interval（毫秒）, recenter_target，"
+            "click_repeat（按住连点：{\"lclick\": {\"interval\": 80, \"press\": 30}}，毫秒，可用于 lclick / rclick / mclick / xbutton1 / xbutton2）。"
+            "摇杆另有 activation（hover 鼠标进圈就工作 / hold 在圈里按住 activation_keys 才工作，如 \"mouse:left\"），用 update_button 的 fields 改。"
+            "动作写法见 action_syntax",
             "additionalProperties": True}
 
 
@@ -102,16 +107,57 @@ def _update_voice(a):
     return {"ok": True, "index": index, "changed": done} if done else {"ok": False, "error": "没有要改的内容"}
 
 
-VOICE_OFF = ('注意：这个方案的语音总开关是关的，语音指令现在不会生效。用户要用语音的话，'
-             '用 set_setting（key=voice_enabled, value=true）打开，并告诉用户。')
+VOICE_OFF = ('注意：这个方案的「运行时启用语音」是关的，进入运行模式时不会启动语音。用户要用语音的话，'
+             '用 set_setting（key=voice_auto_start, value=true）打开，并告诉用户。')
+VOICE_V2_IN_USE = ('注意：这个方案用的是语音V2，这里加的是旧版「语音」的指令，现在不会生效。'
+                   '语音V2 请用 map_voice_phrases；或者用 set_voice_mode（mode=v1）改回旧版。')
 
 
 def _with_voice_note(result, profile):
-    """Voice commands only work with the profile's voice switch on — say so instead of failing silently."""
-    if result.get('ok') and not cfg.load_profile(profile or cfg.get_active_profile_name()).get('voice_enabled'):
-        result['voice_enabled'] = False
-        result['note'] = VOICE_OFF
+    """Old voice commands only work when the profile uses 语音 (v1) and starts voice on run — say so
+    instead of failing silently."""
+    if not result.get('ok'):
+        return result
+    c = cfg.load_profile(profile or cfg.get_active_profile_name())
+    notes = []
+    if c.get('voice_mode') == 'v2':
+        result['voice_mode'] = 'v2'
+        notes.append(VOICE_V2_IN_USE)
+    if not c.get('voice_auto_start', True):
+        result['run_enabled'] = False
+        notes.append(VOICE_OFF)
+    if notes:
+        result['note'] = ' '.join(notes)
     return result
+
+
+_V2_ITEM = {"phrase": {"type": "string", "description": "口令文字（或 list_voice_phrases 给的 id）。要短、彼此读音差别大"},
+            "keys": {"type": "string", "description": "按键 / 组合键 / xmacro:宏名；cancel:last 松开上一个语音按住的键、"
+                     "cancel:all 全部松开；recenter 或 recenter:<目标> 回中"},
+            "action": {"type": "string", "enum": ["click", "press", "release", "auto"],
+                       "description": "click 点一下 / press 按住 / release 松开 / auto 自动：短音点一下，长音按住"},
+            "hold": {"type": "string", "enum": ["voice", "cancel", "time"],
+                     "description": "auto 长音什么时候松开：voice 声音结束 / cancel 说取消口令才松开 / time 过 stop_s 秒"},
+            "long": {"type": "string", "enum": ["press", "repeat"], "description": "auto 长音的效果：press 按住 / repeat 连击"},
+            "repeat_ms": {"type": "integer", "description": "repeat 连击间隔，毫秒 50～1000"},
+            "stop_s": {"type": "number", "description": "hold=time 时按多久，秒 0.5～10"},
+            "click_ms": {"type": "integer", "description": "click / auto 短音每次按下多久，毫秒 30～1000"},
+            "lang": {"type": "string", "enum": ["zh", "en"], "description": "口令语言；省略 = 当前录音语言"}}
+
+
+def _map_voice(a):
+    items = a["mappings"]
+    if not items:
+        return {"ok": False, "error": "mappings 是空列表"}
+    if len(items) > BATCH_MAX:
+        return {"ok": False, "error": f"一次最多 {BATCH_MAX} 句，请分几次"}
+    for i, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            return {"ok": False, "error": f"第 {i} 项必须是对象"}
+        problem = _check_object(_V2_ITEM, ["phrase", "keys"], item)
+        if problem:
+            return {"ok": False, "error": f"第 {i} 项：{problem}。这一批都没有改。"}
+    return ct.map_voice_phrases(items, a.get("profile"))
 
 
 def _batch_items(a, key, single, label):
@@ -215,6 +261,24 @@ TOOLS = {
                              _update_voice, True, False),
     "remove_voice_command": ("删除一条语音指令。", _obj({"index": {"type": "integer"}, "profile": PROFILE}, ["index"]),
                              lambda a: CT.remove_voice_command(a["index"], name=a.get("profile")), True, False),
+    "list_voice_phrases": ("语音V2：这个方案用哪个语音版本、录音语言、语音库里的口令（当前录音语言）各配了什么、"
+                           "待补录的口令，以及还缺什么（模组、开关）。配置语音V2 之前先看它。",
+                           _obj({"profile": PROFILE}), lambda a: ct.voice2_overview(a.get("profile")), False, False),
+    "set_voice_mode": ("选这个方案用哪个语音：v2 语音V2（推荐，用玩家自己的声音，口令要玩家录 3 遍）/ v1 语音（旧版，直接写文字）。"
+                       "两边的设置都会保留。",
+                       _obj({"mode": {"type": "string", "enum": ["v1", "v2"]}, "profile": PROFILE}, ["mode"]),
+                       lambda a: ct.set_voice_mode(a["mode"], a.get("profile")), True, False),
+    "map_voice_phrases": (f"语音V2：给口令配按键（一次最多 {BATCH_MAX} 句，整批算一次修改，有一项不对就整批不改）。"
+                          "口令按文字或 id 找；语音库里还没有的口令会记成「待补录」，按键已经配好，玩家录完 3 遍就能用——"
+                          "AI 不能替玩家录音，配完要告诉玩家去录（结果的 notes 里有步骤）。已配过的口令会被改成新的设置。",
+                          _obj({"mappings": {"type": "array", "minItems": 1, "maxItems": BATCH_MAX,
+                                             "items": {"type": "object", "properties": _V2_ITEM,
+                                                       "required": ["phrase", "keys"], "additionalProperties": False}},
+                                "profile": PROFILE}, ["mappings"]),
+                          _map_voice, True, False),
+    "unmap_voice_phrase": ("语音V2：清除一句口令在这个方案里的按键（口令和录音留在语音库，别的方案不受影响）。",
+                           _obj({"phrase": {"type": "string", "description": "口令文字或 id"}, "profile": PROFILE}, ["phrase"]),
+                           lambda a: ct.unmap_voice_phrase(a["phrase"], a.get("profile")), True, False),
     "add_macro": ("新建一个宏（按键序列），之后可以在任何绑定里用 xmacro:<宏名>。steps: [{type: key, key: \"w\", action: press|release|click} 或 {type: delay, ms: 100}]。",
                   _obj({"name": {"type": "string"}, "steps": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
                         "profile": PROFILE}, ["name", "steps"]),
@@ -307,6 +371,26 @@ _TYPES = {'integer': ('整数', lambda v: isinstance(v, int) and not isinstance(
           'object': ('对象', lambda v: isinstance(v, dict))}
 
 
+def _check_object(props: dict, required, args: dict) -> str:
+    """'' when a flat object fits these properties (missing / unknown / type / enum)."""
+    missing = [k for k in required if args.get(k) is None]
+    if missing:
+        return f'缺少参数：{"、".join(missing)}'
+    unknown = [k for k in args if k not in props]
+    if unknown:
+        return f'不认识的参数：{"、".join(unknown)}（可用：{"、".join(props)}）'
+    for key, value in args.items():
+        spec = props.get(key) or {}
+        kind = spec.get('type')
+        if value is None:
+            continue
+        if isinstance(kind, str) and kind in _TYPES and not _TYPES[kind][1](value):
+            return f'参数 {key} 应该是{_TYPES[kind][0]}，收到的是 {json.dumps(value, ensure_ascii=False)[:40]}'
+        if 'enum' in spec and value not in spec['enum']:
+            return f'参数 {key} 只能是：{"、".join(map(str, spec["enum"]))}'
+    return ''
+
+
 def check_args(name: str, args) -> str:
     """'' when the arguments fit the tool's schema (top level), else a message an AI can act on."""
     schema = TOOLS[name][1]
@@ -349,7 +433,8 @@ def needs_app(name: str) -> bool:
 LABELS = {
     "add_button": "添加按键", "add_buttons": "添加按键", "add_voice_commands": "添加语音指令", "update_button": "修改按键", "move_button": "挪动按键", "remove_button": "删除按键",
     "set_wheel": "设置轮盘", "add_voice_command": "添加语音指令", "update_voice_command": "修改语音指令",
-    "remove_voice_command": "删除语音指令", "add_macro": "新建宏", "remove_macro": "删除宏", "add_app": "登记应用",
+    "remove_voice_command": "删除语音指令", "set_voice_mode": "切换语音版本", "map_voice_phrases": "配置语音V2 口令",
+    "unmap_voice_phrase": "清除语音V2 口令", "add_macro": "新建宏", "remove_macro": "删除宏", "add_app": "登记应用",
     "remove_app": "删除应用", "set_keyboard_assist": "设置键盘辅助", "set_gamepad_assist": "设置手柄辅助",
     "set_camera_assist": "设置摄像头辅助", "set_setting": "修改参数", "reset_setting": "恢复默认参数",
 }
@@ -359,7 +444,7 @@ def describe_call(name: str, args: dict) -> str:
     """Short human line for the undo history: 「修改按键 #0：x、y、w、h」, 「添加语音指令「大招」→ q」."""
     label = LABELS.get(name, name)
     a = {k: v for k, v in (args or {}).items() if k != "profile"}
-    for key, field in (("buttons", "name"), ("commands", "phrase")):
+    for key, field in (("buttons", "name"), ("commands", "phrase"), ("mappings", "phrase")):
         if isinstance(a.get(key), list):
             names = [str(i.get(field)) for i in a[key] if isinstance(i, dict) and i.get(field)]
             return f"{label} ×{len(a[key])}" + (f"：{'、'.join(names)[:60]}" if names else "")

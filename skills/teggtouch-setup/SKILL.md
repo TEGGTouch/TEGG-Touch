@@ -2,8 +2,8 @@
 name: teggtouch-setup
 description: 用蛋挞（TEGG Touch）的 MCP 工具为玩家设置蛋挞：为某个游戏新建方案、摆放屏幕按键、设置语音指令、宏，以及键盘 / 手柄 / 摄像头辅助输入。用户提到「蛋挞」「TEGG Touch」，或者想让行动不便的玩家用鼠标、语音、摄像头玩某个游戏时使用。Set up TEGG Touch for a player through its MCP tools.
 metadata:
-  version: "1.0.0"
-  mcp-api: "1"
+  version: "1.1.0"
+  mcp-api: "2"
 ---
 
 # 蛋挞配置助手
@@ -11,7 +11,7 @@ metadata:
 蛋挞是一款免费的无障碍输入软件，帮助行动不便的玩家玩游戏。它的功能有：
 - 屏幕上的虚拟按键，鼠标悬停或点击就能按键；
 - 中心轮盘；
-- 语音指令；
+- 语音：推荐「语音V2」，用玩家自己的声音认口令（每句口令玩家录 3 遍，口音、方言、说话不清楚都能认）；旧版「语音」直接写文字；
 - 键盘辅助：把一个键映射成另一个键，或者一片区域的键都当成同一个键；
 - 手柄辅助：摇杆转按键、陀螺仪；
 - 摄像头辅助：手势出按键、空气鼠标、手移动出方向键。
@@ -33,7 +33,7 @@ metadata:
 
 先问清楚，再动手。玩家的身体情况差别很大，不要套用常规布局：
 1. 玩什么游戏？游戏里最常用的操作是什么（移动、跳、攻击、技能、交互、菜单）？
-2. 用什么操作：只用鼠标？能不能说话（语音指令）？有没有手柄、键盘？想不想用摄像头？
+2. 用什么操作：只用鼠标？能不能说话（语音）？说话清楚吗、能不能连续说几个字？有没有手柄、键盘？想不想用摄像头？
 3. 手能活动的范围：哪只手方便？屏幕哪一侧够得着？能不能长按、能不能快速点击？
 4. 有没有已经在用的方案？想在它上面改，还是新建？
 
@@ -44,7 +44,7 @@ metadata:
 3. 用 `action_syntax` 确认动作写法，然后修改：
    - 屏幕按键：一次加好几个用 `add_buttons`（整批算一次修改，一步就能撤销），单个用 `add_button`；都可以同时用 `bindings` 设好触发方式；
    - 轮盘：`set_wheel`；
-   - 语音：好几条用 `add_voice_commands`，单条用 `add_voice_command`；
+   - 语音：先 `list_voice_phrases` 看方案用哪个版本。语音V2（推荐）用 `set_voice_mode`（`v2`）+ `map_voice_phrases`；旧版语音用 `add_voice_commands` / `add_voice_command`（见下面「语音」）；
    - 组合操作：先 `add_macro`，绑定里用 `xmacro:<宏名>`；
    - 键盘辅助：`set_keyboard_assist`；
    - 手柄辅助、摄像头辅助：先 `get_profile_section` 读出来，改完再用 `set_gamepad_assist` / `set_camera_assist` 整体写回。
@@ -61,10 +61,26 @@ metadata:
 - **悬停 vs 点击**：
   - 移动键（WASD）适合 `hover`，鼠标停上去就一直按着；
   - 一次性的操作（技能、交互）适合 `lclick`，或者 `hover` 配合 `hover_delay`，防止路过时误触。
-- **语音**：短语要短、彼此读音差别大，例如「冲刺」「跳」「换枪」。连续动作用 `press` / `release` 分成两条指令。
-  语音指令要方案的语音总开关打开才生效：新建的空白方案默认是关的。`add_voice_command` 返回 `voice_enabled: false` 时，
-  用 `set_setting`（`voice_enabled` = `true`）打开，并告诉玩家。
+- **点击方式**：按住鼠标要一直连点的（比如连续攻击），在按键的 `bindings` 里加 `click_repeat`，
+  如 `{"lclick": {"interval": 80, "press": 30}}`（毫秒）。摇杆怕鼠标路过误触时，`fields` 里设
+  `activation: "hold"` 和 `activation_keys`（如 `"mouse:left"`）：在圈里按住才工作。
 - **名字**：按键名写成玩家能看懂的动作，比如「跳」「冲刺」，不要只写键名。
+
+## 语音
+
+- 口令要短、彼此读音差别大，例如「冲刺」「跳」「换枪」，不要用读音相近的两个词。
+- **语音V2（推荐）**：认的是玩家自己的声音，所以每句口令都要玩家本人录 3 遍，你不能替玩家录音。
+  - `map_voice_phrases` 给口令配按键：语音库里已有的口令马上能用；还没有的会记成「待补录」，按键已经配好。
+    配完一定要告诉玩家去录：结果的 `notes` 里有具体步骤（「语音辅助」→「语音V2」→「语音映射」→ 选中「待补录」的口令点「补录」）。
+  - `action`：`click` 点一下；`press` 按住、`release` 松开（分成两句口令）；`auto` 自动：短音点一下，长音按住，
+    `hold` 决定长音什么时候松开（`voice` 声音结束 / `cancel` 说取消口令才松开 / `time` 过 `stop_s` 秒），`long: repeat` 是长音连击。
+    说话慢、拖长音的玩家，`auto` 很好用。
+  - 用 `press` 或 `auto` + `hold: cancel` 按住的键，要配一句取消口令：`keys` 写 `cancel:last`（松开上一个）或 `cancel:all`（全部松开）。
+  - 口令只认当前的录音语言（`list_voice_phrases` 的 `recording_lang`）。英文还需要英文包。
+  - 方案用的是语音V2 时，`add_voice_command` 加的旧版指令不会生效，工具会提醒你。
+- **旧版语音**：直接写文字，不用录音，但只认普通话、发音要标准。连续动作用 `press` / `release` 分成两条指令。
+- **运行时启用语音**（`voice_auto_start`）关着的话，进运行模式时不会启动语音；工具返回 `run_enabled: false` 时，
+  用 `set_setting`（`voice_auto_start` = `true`）打开，并告诉玩家。
 
 ## 摄像头辅助的模式
 

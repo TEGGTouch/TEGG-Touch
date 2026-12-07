@@ -285,6 +285,37 @@ class GamepadEngine:
                 logger.error(f"vgamepad update 失败: {e}")
             self._dirty = False
 
+    # ── 原地重插: 同一个引擎对象, 只换底下的 ViGEm 设备 ──
+    def replug(self, gap: float = 0.3) -> bool:
+        """拔下虚拟手柄, 停 gap 秒, 再插一个新的, 并把当前合成状态写回去。
+
+        游戏把它当成「新接入的手柄」重新配对 (真手柄断开重连后, 游戏常常还配着已失效的
+        真手柄, 不会自己转到早就插着的虚拟手柄上; 2026-12-02 Neyasnoe + Xbox BLE 实测)。
+        引用本对象的地方 (摄像头辅助等) 不用换; 设备 key 可能变, 调用方要重新 probe。"""
+        vg = _try_import_vgamepad()
+        if vg is None:
+            return False
+        import time
+        old, self._pad = self._pad, None
+        del old                                   # vgamepad __del__ → 从 ViGEmBus 拔出
+        self._virtual_key = None
+        time.sleep(gap)
+        try:
+            self._pad = vg.VX360Gamepad()
+        except Exception as e:
+            logger.error(f"虚拟手柄重插失败: {e}")
+            return False
+        for label in self._pressed_buttons:
+            self._pad.press_button(self._button_map[label])
+        self._pad.left_joystick_float(*self._lstick)
+        self._pad.right_joystick_float(*self._rstick)
+        self._pad.left_trigger_float(self._ltrigger)
+        self._pad.right_trigger_float(self._rtrigger)
+        self._dirty = True
+        self.flush()
+        logger.info("虚拟手柄已重插 (让游戏重新配对)")
+        return True
+
     # ── 退出 run 模式时归零; 指定 source 时只松开该来源的部分 ──
     def release_all(self, source: str | None = None):
         if source is not None:
