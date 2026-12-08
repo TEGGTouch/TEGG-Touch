@@ -100,8 +100,10 @@ class ToolbarTipWidget(QLabel):
         tip_x = tb_x + (tb_w - tw) // 2
         tip_y = tb_y - th - _GAP
 
-        # 如果上方空间不够 (极端情况)，放到下方
-        if tip_y < 0:
+        # 上方空间不够就放到下方; 按工具栏所在屏幕的可用区域判断 (副屏在主屏上方时坐标本来就是负数)
+        screen = toolbar.screen()
+        top = screen.availableGeometry().top() if screen else 0
+        if tip_y < top:
             tip_y = tb_geo.y() + tb_geo.height() + _GAP
 
         self.move(tip_x, tip_y)

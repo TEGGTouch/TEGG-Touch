@@ -84,7 +84,7 @@ except ImportError:
     sys.exit(1)
 
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon
 from views.overlay_window import OverlayWindow
 
@@ -97,6 +97,7 @@ def _show_post_update_notice(parent):
         install_dir = consume_post_update_marker()
         if not install_dir:
             return
+        parent._just_updated = True          # add-ons follow at once (_check_for_updates)
         from views.post_update_dialog import PostUpdateDialog
         dlg = PostUpdateDialog(install_dir, parent)
         dlg.show()
@@ -108,15 +109,70 @@ def _show_post_update_notice(parent):
 
 
 def _check_for_updates(parent):
-    """启动后台更新检查，有新版本时弹窗提示, 用户点立即更新走自动下载 + 安装流程。"""
+    """启动后台更新检查，有新版本时弹窗提示, 用户点立即更新走自动下载 + 安装流程。
+    组件 (core/addon_updates.py) 跟在后面: 本体没有新版时再查 (新组件可能要求新本体);
+    刚更新完本体, 或「一键更新」先装了本体 → 这次启动不等一天, 直接把组件全部更新。"""
+    from core import addon_updates
     from core.update_checker import UpdateChecker
     from views.update_dialog import start_update_flow
 
+    if addon_updates.take_after_restart() or getattr(parent, '_just_updated', False):
+        _check_addon_updates(parent, force=True, auto_start=True)
+    state = {'app_update': False}
+
+    def on_app_update(release):
+        state['app_update'] = True
+        start_update_flow(parent, release)
+
     checker = UpdateChecker(parent)
-    checker.update_available.connect(
-        lambda release: start_update_flow(parent, release))
+    checker.update_available.connect(on_app_update)
+    checker.finished.connect(lambda: None if state['app_update'] else _check_addon_updates(parent))
     checker.start()
     parent._update_checker = checker
+
+
+class _AddonCheckResult(QObject):
+    ready = pyqtSignal(object, bool)          # pending list, auto_start
+
+
+def _check_addon_updates(parent, force=False, auto_start=False):
+    """组件更新检查 (后台线程), 有新版就弹「组件更新」窗口。一天一次; 有组件低于本体要求的最低版本时每次启动都查。"""
+    from core import addon_updates
+    if getattr(parent, '_addon_check_running', False) or getattr(parent, '_addon_checked', False):
+        return                                # once per start
+    if not (force or addon_updates.required_ids() or addon_updates.should_check()):
+        return
+    parent._addon_check_running = True
+    parent._addon_checked = True
+    bridge = _AddonCheckResult(parent)
+
+    def show(pending, auto):
+        parent._addon_check_running = False
+        if not pending:
+            return
+        from views.addon_update_dialog import show_for
+        dlg = show_for(pending, parent, auto_start=auto)
+        if hasattr(parent, '_refresh_voice_state'):
+            dlg.updated.connect(parent._refresh_voice_state)
+
+    bridge.ready.connect(show)
+    parent._addon_check_bridge = bridge
+
+    def work():
+        pending = []
+        try:
+            pending = addon_updates.check()
+            addon_updates.save_check()
+            logger.info("组件更新检查: %s", ', '.join(f'{p.addon_id} {p.installed}->{p.release.version}' for p in pending) or '都是最新')
+        except Exception as e:  # noqa: BLE001
+            logger.info("组件更新检查失败: %s", e)
+        try:
+            bridge.ready.emit(pending, auto_start)
+        except RuntimeError:                  # quitting
+            pass
+
+    import threading
+    threading.Thread(target=work, name='tegg-addon-check', daemon=True).start()
 
 
 

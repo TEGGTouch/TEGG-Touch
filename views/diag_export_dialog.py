@@ -5,6 +5,7 @@ TEGG Touch (PyQt6) - views/diag_export_dialog.py
 list_recent_log_paths(10) 返回 paths[:10], 实际不足 10 条时有多少打多少。
 """
 
+from core.constants import C_AMBER  # download progress bars are amber everywhere
 import os
 import zipfile
 import subprocess
@@ -159,7 +160,7 @@ class DiagExportDialog(QDialog):
                 background: #2A2A2A; border: none; border-radius: 6px;
             }}
             QProgressBar::chunk {{
-                background: {C_CYBER_H}; border-radius: 6px;
+                background: {C_AMBER}; border-radius: 6px;
             }}
         """)
         v.addWidget(self._bar)

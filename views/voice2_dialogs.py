@@ -116,6 +116,25 @@ def batch_notes(text, lib, lang):
 # ── recording language (录音语言) ────────────────────────────────────────
 LANG_NAMES = {'zh': '中文', 'en': 'English'}
 
+_VOICE_ERRORS = {
+    'voice2.error_restart': ('模型包刚装好，请重启蛋挞后再使用语音V2。', 'The model pack was just installed; restart TEGG Touch to use Voice V2.'),
+    'voice2.error_model_missing': ('还没有下载语音V2 模组。', 'The Voice V2 module is not installed.'),
+    'voice2.error_en_missing': ('还没有下载语音V2 英文包。', 'The Voice V2 English pack is not installed.'),
+    'voice2.error_addon_old': ('语音V2 模组需要更新才能使用：在「设置 → 驱动和组件」里更新。',
+                               'The Voice V2 module needs an update: Settings → Components.'),
+    'voice.error_no_commands': ('本方案还没有配按键的口令。', 'No mapped phrases in this profile.'),
+    'voice.error_model_load': ('语音模型加载失败，语音没有启动。语音V2 可以在「设置 → 驱动和组件」里更新或重装语音V2 模组。',
+                               'The speech model could not load; voice is off. For Voice V2, update or reinstall the module '
+                               'in Settings → Components.'),
+    'voice.error_no_mic': ('麦克风打不开，语音没有启动。', 'The microphone could not be opened; voice is off.'),
+}
+
+
+def voice_error_text(key: str) -> str:
+    """A voice engine error key ('voice.error_model_load:<detail>' …) as one line for the player."""
+    zh_en = _VOICE_ERRORS.get(key.split(':')[0])
+    return ui_text(*zh_en) if zh_en else ui_text('语音出错：', 'Voice error: ') + key
+
 
 def ensure_lang_pack(parent, lang) -> bool:
     """English needs the 语音V2 英文包: offer the verified download. True when the language is usable."""
@@ -1955,13 +1974,8 @@ class Voice2TestDialog(_Shell):
                            long_press=True)          # trial: short / long sounds, shown per result
 
     def _on_error(self, key):
-        texts = {'voice2.error_restart': ('模型包刚装好，请重启蛋挞后再使用语音V2。', 'The model pack was just installed; restart TEGG Touch to use Voice V2.'),
-                 'voice2.error_model_missing': ('还没有下载语音V2 模组。', 'The Voice V2 module is not installed.'),
-                 'voice2.error_en_missing': ('还没有下载语音V2 英文包。', 'The Voice V2 English pack is not installed.'),
-                 'voice.error_no_commands': ('本方案还没有配按键的口令。', 'No mapped phrases in this profile.')}
-        zh_en = texts.get(key.split(':')[0])
         self._mask.hide()
-        self.status.setText(ui_text(*zh_en) if zh_en else ui_text('出错：', 'Error: ') + key)
+        self.status.setText(voice_error_text(key))
         self.status.setStyleSheet(f'color: {BAD}; background: transparent;')
 
     def _on_status(self, key):

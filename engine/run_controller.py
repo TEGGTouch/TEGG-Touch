@@ -153,6 +153,7 @@ class RunController(QObject):
     gamepad_assist_message = pyqtSignal(str)  # 手柄辅助输入无法启动的原因 (界面提示用)
     gamepad_assist_state_changed = pyqtSignal(bool)  # 手柄辅助输入是否正在工作 (运行工具栏状态)
     camera_assist_message = pyqtSignal(str)   # 摄像头辅助无法启动 / 摄像头出错的原因 (界面提示用)
+    voice_message = pyqtSignal(str)           # 语音引擎错误 key (界面提示用; 以前只写日志, 用户只看到「说了没反应」)
     camera_assist_state_changed = pyqtSignal(bool)  # 摄像头辅助是否正在工作 (运行工具栏状态)
 
     def __init__(self, scene, window, cursor_input=None):
@@ -2641,7 +2642,7 @@ class RunController(QObject):
             self._voice_engine.command_recognized.connect(
                 lambda *args: self._on_voice_command(*args) if epoch == self._profile_epoch else None)
             self._voice_engine.error_occurred.connect(
-                lambda e: logger.warning(f"语音引擎错误: {e}"))
+                lambda e: (logger.warning(f"语音引擎错误: {e}"), self.voice_message.emit(e)))
             if v2:
                 self._voice_engine.start(commands, language, mic_device=mic_device,
                                          ambient=voice_config.get('voice2_ambient', ''),

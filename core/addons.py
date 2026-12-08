@@ -77,6 +77,8 @@ REGISTRY = {
         'name': ('语音V2 模组（含中文）', 'Voice V2 module (with Chinese)'),
         'approx_mb': 90,
         'paths': ('site', 'model'),
+        # oldest version this app works with: 1.0.3 loads its model from non-ASCII install paths (D:\蛋挞)
+        'min_version': '1.0.3',
     },
     # 语音V2 English: SenseVoice model (+ embedding output) and an English 'should not fire' pack.
     # Data only — the code is in voice-model (voice_v2.en), which must be installed too.
@@ -211,6 +213,16 @@ def installed_version(addon_id: str) -> str | None:
 def is_dev(addon_id: str) -> bool:
     path = active_dir(addon_id)
     return bool(path) and path != install_dir(addon_id)
+
+
+def below_minimum(addon_id: str) -> bool:
+    """The installed copy is older than REGISTRY['min_version'] (this app needs an update of it).
+    Development copies (.addons-dev) never count: they run addon_src directly."""
+    minimum = REGISTRY.get(addon_id, {}).get('min_version')
+    if not minimum or status(addon_id) != 'ready' or is_dev(addon_id):
+        return False
+    installed = installed_version(addon_id)
+    return bool(installed) and is_newer(minimum, installed)
 
 
 def model_path(addon_id: str) -> str:
@@ -365,11 +377,13 @@ def download(release: AddonRelease, dest: str, progress=None, cancelled=None, op
             length = response.headers.get('Content-Length') if hasattr(response, 'headers') else None
             if length is not None and int(length) != release.size:
                 raise AddonError('补充包大小和清单不一致')
+            # read1: whatever has arrived (up to _CHUNK), so a cancel is seen at once even on a slow line
+            read = getattr(response, 'read1', None) or response.read
             with open(part, 'wb') as output:
                 while True:
                     if cancelled and cancelled():
                         raise AddonError('cancelled')
-                    chunk = response.read(_CHUNK)
+                    chunk = read(_CHUNK)
                     if not chunk:
                         break
                     done += len(chunk)
@@ -410,6 +424,21 @@ def staged_version(addon_id: str) -> str | None:
         return None
 
 
+def _new_dir(prefix: str, root: str, create: bool = True) -> str:
+    """A fresh folder name inside root (created unless create=False). Not tempfile.mkdtemp: since Python 3.13
+    its folders get an owner-only ACL on Windows with inheritance off, and the swap keeps that ACL — an add-on
+    installed by the elevated app could then not be read or deleted by the player's normal processes
+    (Explorer, the non-admin MCP helper). A plain mkdir inherits the install folder's permissions."""
+    import secrets
+    for _ in range(100):
+        path = os.path.join(root, prefix + secrets.token_hex(4))
+        if not os.path.exists(path):
+            if create:
+                os.mkdir(path)
+            return path
+    raise AddonError('no free folder name')
+
+
 def install_archive(addon_id: str, archive_path: str) -> str:
     """Extract a verified archive into place (staging folder + rename). When the add-on is loaded in this
     process (its DLLs cannot be swapped while in use), the new version is kept in update_dir() and put in
@@ -417,7 +446,7 @@ def install_archive(addon_id: str, archive_path: str) -> str:
     validate_archive(archive_path, addon_id)
     root = addons_root()
     os.makedirs(root, exist_ok=True)
-    staging = tempfile.mkdtemp(prefix=f'.staging-{addon_id}-', dir=root)
+    staging = _new_dir(f'.staging-{addon_id}-', root)
     try:
         with zipfile.ZipFile(archive_path) as archive:
             archive.extractall(staging)
@@ -436,8 +465,7 @@ def install_archive(addon_id: str, archive_path: str) -> str:
             return waiting
         _drop_staged(addon_id)
         if os.path.exists(target):
-            old = tempfile.mkdtemp(prefix=f'.old-{addon_id}-', dir=root)
-            os.rmdir(old)
+            old = _new_dir(f'.old-{addon_id}-', root, create=False)
             os.replace(target, old)
         os.replace(staging, target)
         staging = None
@@ -527,8 +555,7 @@ def apply_staged(root: str) -> list:
             target = os.path.join(root, addon_id)
             old = None
             if os.path.exists(target):
-                old = tempfile.mkdtemp(prefix=f'.old-{addon_id}-', dir=root)
-                os.rmdir(old)
+                old = _new_dir(f'.old-{addon_id}-', root, create=False)
                 os.replace(target, old)
             try:
                 os.replace(waiting, target)

@@ -166,6 +166,7 @@ class OverlayWindow(QGraphicsView):
         self._run_controller.gamepad_assist_message.connect(self._on_gamepad_assist_message)
         self._edit_toolbar.camera_assist_clicked.connect(self._on_camera_assist_clicked)
         self._run_controller.camera_assist_message.connect(self._on_camera_assist_message)
+        self._run_controller.voice_message.connect(self._on_voice_message)
         self._edit_toolbar.camera_mode_changed.connect(self._on_camera_mode_changed)
         self._edit_toolbar.camera_mode_help_clicked.connect(self._open_camera_mode_help)
         # 问题反馈 → 设置 → 问题反馈; 圆圈数字 = 有新回复的反馈条数 (启动后 8 秒查一次, 之后每 6 小时)
@@ -806,6 +807,11 @@ class OverlayWindow(QGraphicsView):
         logger.info("Camera Assist saved: enabled=%s, left=%s, right=%s", settings.get('enabled'),
                     settings.get('hands', {}).get('left', {}).get('role'),
                     settings.get('hands', {}).get('right', {}).get('role'))
+
+    def _on_voice_message(self, key: str):
+        """语音引擎没能启动 / 出错: 提示原因和去哪里处理 (以前只写日志)。"""
+        from views.voice2_dialogs import voice_error_text
+        self._toast.show_toast(voice_error_text(key), 6000)
 
     def _on_camera_assist_message(self, reason: str):
         text = {

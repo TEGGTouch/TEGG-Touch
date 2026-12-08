@@ -35,8 +35,28 @@ _MOUSE_EVENTS = {QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress,
                  QEvent.Type.HoverEnter, QEvent.Type.HoverLeave, QEvent.Type.HoverMove}
 
 
+_GWLP_HWNDPARENT = -8          # SetWindowLongPtr index of a top-level window's owner
+_api.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+_api.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+
+
 def alive(widget):
     return widget is not None and not sip.isdeleted(widget)
+
+
+def own_popup(popup):
+    """A Qt popup (combo list, menu) is an unowned topmost window on Windows. Raising the pointer
+    layer lifts the overlay's whole owned group (overlay, toolbars, pointer) above it, so a list that
+    opens over its toolbar ends up hidden behind it. Owned by the window it opened from, the popup
+    joins that group and always stays just above its opener (the pointer still draws on top)."""
+    opener = popup.parentWidget()
+    host = opener.window() if alive(opener) else None
+    if host is None or host is popup:
+        return
+    try:
+        _api.SetWindowLongPtrW(int(popup.winId()), _GWLP_HWNDPARENT, int(host.winId()))
+    except Exception:  # noqa: BLE001 - z-order only, never block the popup
+        pass
 
 
 class VirtualMouseEvent(QMouseEvent):
@@ -371,6 +391,8 @@ class UiPointerController(QObject):
         kind = event.type()
         if kind in (QEvent.Type.Show, QEvent.Type.ZOrderChange, QEvent.Type.WindowActivate):
             if obj.isWindow():
+                if kind == QEvent.Type.Show and obj.windowType() == Qt.WindowType.Popup:
+                    own_popup(obj)
                 self._stack_serial += 1
                 self._stack[id(obj)] = self._stack_serial
                 self.layer.invalidate_stack()

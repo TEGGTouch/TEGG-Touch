@@ -202,16 +202,35 @@ class ComponentsPage(QWidget):
         self._latest = {}            # component id -> latest version (from the network)
         self._release = None         # the newest app release (download URL, size, SHA256)
         self._busy = set()           # cards with a download / install running
+        self._bg = set()             # cards whose add-on the 组件更新 window is updating (shown here too)
         self._checked = False
         fn = get_font()
         self.setStyleSheet('background: transparent;')
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
+        head = QHBoxLayout()
+        head.setSpacing(12)
         title = QLabel(ui_text('驱动和组件', 'Drivers & components'))
         title.setFont(_make_font(fn, 18, bold=True))
         title.setStyleSheet('color: white; background: transparent;')
-        lay.addWidget(title)
+        head.addWidget(title)
+        head.addStretch()
+        # 「一键更新」: the app first (restart), then every add-on (core/addon_updates.py); drivers need admin, not included
+        self._all_btn = QPushButton(ui_text('一键更新', 'Update all'))
+        self._all_btn.setFixedHeight(36)
+        self._all_btn.setMinimumWidth(120)
+        self._all_btn.setStyleSheet(PRIMARY_BTN)
+        self._all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._all_btn.clicked.connect(self._update_all)
+        self._all_btn.hide()
+        head.addWidget(self._all_btn)
+        lay.addLayout(head)
+        self._all_line = QLabel('')
+        self._all_line.setWordWrap(True)
+        self._all_line.setFont(_make_font(fn, 13))
+        self._all_line.setStyleSheet(f'color: {AMBER_BG}; background: transparent;')
+        self._all_line.hide()
         intro = QLabel(ui_text('这里管理需要另外安装的驱动和组件：装好以后有新版本，从这里更新。打开本页时会检查一次新版本，不会自动下载。',
                                'Drivers and components installed separately. Update them here once they are '
                                'installed. Opening this page checks for new versions once; nothing downloads by itself.'))
@@ -219,6 +238,7 @@ class ComponentsPage(QWidget):
         intro.setFont(_make_font(fn, 13))
         intro.setStyleSheet('color: #AAA; background: transparent;')
         lay.addWidget(intro)
+        lay.addWidget(self._all_line)
         self._app = _Card(ui_text('蛋挞', 'TEGG Touch'), ui_text('程序本体。', 'The app itself.'), fn)
         self._drivers = {
             'vigem': _Card(ui_text('虚拟手柄驱动 ViGEmBus', 'Virtual controller driver ViGEmBus'),
@@ -249,6 +269,10 @@ class ComponentsPage(QWidget):
             lay.addWidget(card)
         lay.addStretch()
         self.refresh()
+        self._sync = QTimer(self)    # follow updates running in the 组件更新 window (it may be hidden)
+        self._sync.setInterval(400)
+        self._sync.timeout.connect(self._sync_background)
+        self._sync.start()
 
     # ── helpers ──
     def _run(self, card, fn, done, progress=None):
@@ -279,6 +303,77 @@ class ComponentsPage(QWidget):
         self._refresh_voice()
         self._refresh_addon(self._voice_en, components.VOICE_EN)
         self._refresh_skill()
+        self._refresh_all()
+
+    # ── 一键更新 ──
+    def _updates(self):
+        """[(component id, name, installed, latest)] the one-click update would install (app first)."""
+        out = []
+        latest = self._latest.get(components.APP)
+        installed = components.app_info()['installed']
+        if self._release is not None and latest not in (None, '?', 'none') and components._cmp(installed, latest) < 0:
+            out.append((components.APP, ui_text('蛋挞', 'TEGG Touch'), installed, latest))
+        from core import addon_updates, addons
+        for addon_id in addon_updates.ORDER:
+            latest = self._latest.get(addon_id)
+            if latest in (None, '?', 'none'):
+                continue
+            current = addon_updates.installed_version(addon_id)
+            if current and components._cmp(current, latest) < 0 and not addons.staged_version(addon_id):
+                out.append((addon_id, ui_text(*addons.REGISTRY[addon_id]['name']), current, latest))
+        return out
+
+    def _refresh_all(self):
+        if self._bg:                 # the 组件更新 window is at work: one button brings it back
+            self._all_btn.setText(ui_text('查看更新进度', 'Show progress'))
+            self._all_btn.setVisible(True)
+            self._all_btn.setEnabled(True)
+            self._all_line.setVisible(True)
+            self._all_line.setText(ui_text('组件正在后台更新，进度显示在下面的卡片上。', 'Components are updating in the background; see the cards below.'))
+            return
+        self._all_btn.setText(ui_text('一键更新', 'Update all'))
+        updates = self._updates()
+        running = bool(self._busy) or getattr(self, '_all_running', False)
+        self._all_btn.setVisible(bool(updates))
+        self._all_btn.setEnabled(not running)
+        self._all_line.setVisible(bool(updates))
+        if updates:
+            items = ui_text('、', ', ').join(f'{name} {old} → {new}' for _id, name, old, new in updates)
+            note = ui_text('（先更新本体并重启，重启后自动接着更新组件）', ' (the app first; components follow after the restart)') \
+                if updates[0][0] == components.APP and len(updates) > 1 else ''
+            self._all_line.setText(ui_text('可更新：', 'Updates: ') + items + note)
+
+    def _update_all(self):
+        """App first: download + restart, the add-ons follow at the next start (addon_updates flag).
+        No app update: the 组件更新 window updates every add-on one after another."""
+        from core import addon_updates
+        if self._bg:
+            self._show_update_window()
+            return
+        updates = self._updates()
+        if not updates:
+            return
+        if updates[0][0] == components.APP:
+            if len(updates) > 1:
+                addon_updates.request_after_restart()
+            self._app_update(after_failure=addon_updates.cancel_after_restart)
+            return
+        self._all_running = True
+        self._all_btn.setEnabled(False)
+        self._all_line.setText(ui_text('正在准备组件更新…', 'Getting the component updates ready…'))
+
+        def done(pending, error):
+            self._all_running = False
+            if error or not pending:
+                self._all_line.setText(ui_text('暂时查不到组件更新，稍后再试。', 'Could not get the component updates; try again later.')
+                                       if error else ui_text('组件都已是最新版。', 'All components are up to date.'))
+                self.check_latest()
+                return
+            from views.addon_update_dialog import show_for
+            dlg = show_for(pending, self.host, auto_start=True, on_restart=self._restart_now)
+            dlg.updated.connect(lambda: (None if sip.isdeleted(self) else (self.check_latest(), self._notify_owner())))
+            self.refresh()
+        self._run(self._app, lambda _p: addon_updates.check(), done)
 
     def check_now(self):
         """关于蛋挞 → 检查更新 lands here: check local drivers / add-on again and ask the server."""
@@ -401,7 +496,7 @@ class ComponentsPage(QWidget):
         if info['installed']:
             line = ui_text(f'已装 {info["installed"]}', f'Installed {info["installed"]}')
             if info['dev']:
-                line += ui_text('（开发版，来自 .addons-dev）', ' (development copy)')
+                line += ui_text('（开发版，来自 .addons-dev，不检查更新）', ' (development copy, not updated)')
         else:
             line = ui_text(f'未安装 · 下载约 {info["approx_mb"]} MB', f'Not installed · about {info["approx_mb"]} MB')
         if latest == 'none':
@@ -415,8 +510,10 @@ class ComponentsPage(QWidget):
             line += ui_text(f' · 新版 {staged} 已下载，重启蛋挞后生效', f' · {staged} downloaded, applies after a restart')
         card.version.setText(line)
         state = info['state'] if latest is not None or info['state'] == 'missing' else 'checking'
+        if info['dev'] and state in ('update', 'checking'):
+            state = 'installed'         # a download goes to addons/, which .addons-dev shadows: never offer one
         card.set_state('reboot' if staged else state)
-        if card in self._busy:
+        if card in self._busy or card in self._bg:
             return
         if staged:                                      # nothing to guess: one button finishes the update
             card.set_buttons([(ui_text('立即重启', 'Restart Now'), lambda _=False: self._restart_now(), True)])
@@ -426,7 +523,7 @@ class ComponentsPage(QWidget):
         install = lambda _=False, a=addon_id: self._addon_install(a)          # noqa: E731
         if info['state'] == 'missing' and latest != 'none':
             buttons.append((ui_text('下载安装', 'Download'), install, True))
-        elif info['state'] == 'update':
+        elif info['state'] == 'update' and not info['dev']:
             buttons.append((ui_text('更新', 'Update'), install, True))
         if info['installed'] and not info['dev']:
             buttons.append((ui_text('卸载', 'Uninstall'), lambda _=False, a=addon_id: self._addon_uninstall(a), False))
@@ -449,7 +546,7 @@ class ComponentsPage(QWidget):
             line += ui_text(' · 已是最新', ' · up to date')
         card.version.setText(line)
         card.set_state(info['state'] if latest is not None else 'checking')
-        if card in self._busy:
+        if card in self._busy or card in self._bg:
             return
         card.set_buttons([(ui_text('更新', 'Update'), self._skill_update, True)] if info['state'] == 'update' else [])
         card.set_link(ui_text('在「AI 接入」里装给 AI 软件 →', 'Install it for your AI apps in AI connection →'),
@@ -457,8 +554,11 @@ class ComponentsPage(QWidget):
 
     def _skill_update(self):
         """Download the newer skill, then refresh the copies already installed in AI apps."""
-        from core import addons, mcp_skills
+        from core import addon_updates, addons, mcp_skills
         card = self._skill
+        if not addon_updates.claim(components.SKILL):
+            self._show_update_window()
+            return
         self._busy.add(card)
         card.set_buttons([])
         card.progress.setRange(0, 0)
@@ -471,6 +571,7 @@ class ComponentsPage(QWidget):
             return result
 
         def done(result, error):
+            addon_updates.release(components.SKILL)
             self._busy.discard(card)
             if error:
                 from views.camera_addon_dialog import _error_text
@@ -488,19 +589,72 @@ class ComponentsPage(QWidget):
                 ai_page.refresh()
         self._run(card, work, done)
 
+    # ── updates running in the 组件更新 window ──
+    def _addon_cards(self):
+        return {components.VOICE_MODEL: self._voice, components.VOICE_EN: self._voice_en,
+                components.VIDEO_ASSIST: self._cam, components.SKILL: self._skill}
+
+    def _sync_background(self):
+        """Show on each card what the 组件更新 window is doing (it may be hidden); refresh when it is done."""
+        if not self.isVisible():
+            return
+        from core import addon_updates
+        changed = False
+        for addon_id, card in self._addon_cards().items():
+            if card in self._busy:                       # this page's own download
+                continue
+            prog = addon_updates.progress(addon_id)
+            if prog is None:
+                if card in self._bg:
+                    self._bg.discard(card)
+                    card.progress.hide()
+                    card.say('')
+                    changed = True
+                continue
+            if card not in self._bg:
+                self._bg.add(card)
+                card.set_buttons([(ui_text('查看更新窗口', 'Show update window'), self._show_update_window, False),
+                                  (ui_text('取消', 'Cancel'), lambda _=False, a=addon_id: addon_updates.request_cancel(a), False)])
+                card.set_link('', None)
+                changed = True
+            done, total = prog
+            card.progress.show()
+            if total:
+                card.progress.setRange(0, total)
+                card.progress.setValue(done)
+                card.say(ui_text(f'「组件更新」窗口正在后台更新：{done / 1048576:.1f} / {total / 1048576:.1f} MB',
+                                 f'Updating in the Component updates window: {done / 1048576:.1f} / {total / 1048576:.1f} MB'))
+            else:
+                card.progress.setRange(0, 0)
+                card.say(ui_text('「组件更新」窗口正在后台更新…', 'Updating in the Component updates window…'))
+        if changed:
+            if not self._bg:
+                self.check_latest()                      # finished: show the new versions
+                self._notify_owner()
+            self._refresh_all()
+
+    def _show_update_window(self, _checked=False):
+        from views.addon_update_dialog import bring_back
+        if not bring_back():
+            self.refresh()
+
     # ── app ──
-    def _app_update(self):
-        """Download the new version with progress in the card, then restart TEGG Touch to install it."""
+    def _app_update(self, _checked=False, after_failure=None):
+        """Download the new version with progress in the card, then restart TEGG Touch to install it.
+        `after_failure`: called when it does not get to the restart (一键更新 drops its add-on flag)."""
+        failed = after_failure or (lambda: None)
         import tempfile
         from core import telemetry
         from core.update_installer import UpdateError, apply_update, begin_update, download_release, end_update
         from core.update_manifest import package_name
         release = self._release
         if release is None:
+            failed()
             self.check_now()
             return
         card = self._app
         if not begin_update():
+            failed()
             card.say(ui_text('更新窗口里已经在下载新版本了，请稍候。', 'The update window is already downloading the new version.'))
             return
         self._busy.add(card)
@@ -525,6 +679,7 @@ class ComponentsPage(QWidget):
             self._busy.discard(card)
             if error:
                 end_update()
+                failed()
                 telemetry.track('update', id='app', action='download', result='error')
                 card.say(ui_text('下载失败：', 'Download failed: ') + error, error=True)
                 self.refresh()
@@ -535,10 +690,12 @@ class ComponentsPage(QWidget):
                 apply_update(zip_path)
             except UpdateError as e:
                 end_update()
+                failed()
                 card.say(str(e), error=True)
                 self.refresh()
             except Exception as e:
                 end_update()
+                failed()
                 telemetry.track('update', id='app', action='apply', result='error', code=type(e).__name__)
                 card.say(ui_text('无法启动更新：', 'Could not start the update: ') + str(e), error=True)
                 self.refresh()
@@ -604,10 +761,15 @@ class ComponentsPage(QWidget):
         self._addon_install(components.VIDEO_ASSIST, archive)
 
     def _addon_install(self, addon_id, archive=None):
-        from core import addons
+        from core import addon_updates, addons
         card = self._addon_card(addon_id)
+        if not addon_updates.claim(addon_id):
+            self._show_update_window()
+            return
         self._busy.add(card)
-        card.set_buttons([])
+        card.set_buttons([] if archive else
+                         [(ui_text('取消', 'Cancel'), lambda _=False, a=addon_id: addon_updates.request_cancel(a), False)])
+        card.set_link('', None)
         card.progress.setRange(0, 0)
         card.progress.show()
         card.say(ui_text('正在下载…' if not archive else '正在校验并安装…', 'Downloading…' if not archive else 'Installing…'))
@@ -626,9 +788,10 @@ class ComponentsPage(QWidget):
             if archive:
                 addons.install_archive(addon_id, archive)
                 return None
-            return addons.install(addon_id, progress=report)
+            return addons.install(addon_id, progress=report, cancelled=lambda: addon_updates.cancel_requested(addon_id))
 
         def done(result, error):
+            addon_updates.release(addon_id)
             self._busy.discard(card)
             if error:
                 from views.camera_addon_dialog import _error_text

@@ -6,6 +6,7 @@ ViGEmBus 驱动检测/安装弹窗 — 5 状态机:
 """
 
 from __future__ import annotations
+from core.constants import C_AMBER  # download progress bars are amber everywhere
 
 import logging
 
@@ -151,7 +152,7 @@ class GamepadInstallDialog(QDialog):
                 background: #2A2A2A; border: none; border-radius: 6px;
             }}
             QProgressBar::chunk {{
-                background: {C_CYBER_H}; border-radius: 6px;
+                background: {C_AMBER}; border-radius: 6px;
             }}
         """)
         self._bar.setVisible(False)

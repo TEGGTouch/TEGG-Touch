@@ -64,6 +64,9 @@ class _Voice2Thread(QThread):
         if addons.status('voice-model') != 'ready':
             self.error_occurred.emit('voice2.error_model_missing')
             return
+        # older than this app needs (core/addons REGISTRY): still tried — 1.0.2 works outside non-ASCII paths and
+        # the player may be offline — but a failure then says 'update the module' (startup offers the update)
+        old_module = addons.below_minimum('voice-model')
         if self._lang == 'en' and addons.status(voice_library.EN_ADDON) != 'ready':
             self.error_occurred.emit('voice2.error_en_missing')
             return
@@ -97,7 +100,7 @@ class _Voice2Thread(QThread):
                 self._rec = vv.Recognizer(model, rec_entries, templates, **kw)
         except Exception as e:  # noqa: BLE001
             logger.exception('语音V2: 模型加载失败')
-            self.error_occurred.emit(f'voice.error_model_load:{e}')
+            self.error_occurred.emit('voice2.error_addon_old' if old_module else f'voice.error_model_load:{e}')
             return
         if not self._emit:
             return

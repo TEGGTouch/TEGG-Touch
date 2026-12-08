@@ -19,7 +19,7 @@ from views.edit_toolbar import (
     _detect_icon_font, _make_font,
     C_CLOSE, C_CLOSE_H,
 )
-from core.constants import C_PM_BG, C_CYBER, C_CYBER_H, C_GRAY
+from core.constants import C_AMBER, C_PM_BG, C_CYBER, C_CYBER_H, C_GRAY
 
 
 def start_update_flow(parent, release: ReleaseInfo) -> "UpdateDialog":
@@ -210,7 +210,7 @@ class UpdateDialog(QDialog):
                 background: #1F1F1F; border: none; border-radius: 6px;
             }}
             QProgressBar::chunk {{
-                background: {C_CYBER}; border-radius: 6px;
+                background: {C_AMBER}; border-radius: 6px;
             }}
         """)
         self._progress_bar.setVisible(False)
