@@ -399,7 +399,21 @@ def apply_update(zip_path: str) -> None:
     from PyQt6.QtCore import QTimer
     app = QApplication.instance()
     if app is not None:
+        # Qt 6: quit() first asks every window to close and gives up if one refuses. The update popup
+        # refuses while installing, so mark the restart first (UpdateDialog.closeEvent lets it close).
+        app.setProperty(UPDATE_RESTARTING, True)
         QTimer.singleShot(2000, app.quit)
+        QTimer.singleShot(8000, _log_still_running)
+
+
+UPDATE_RESTARTING = 'update_restarting'
+
+
+def _log_still_running():
+    """Still here 8 s after quit: say which windows kept it open (the updater waits 30 s, then gives up)."""
+    app = QApplication.instance()
+    names = [type(w).__name__ for w in (app.topLevelWidgets() if app else []) if w.isVisible()]
+    logger.warning("主程序在升级时没有退出; 可见窗口: %s", ', '.join(names) or '-')
 
 
 # ─────────────────────────────────────────────────────────────────────

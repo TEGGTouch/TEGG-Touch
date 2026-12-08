@@ -300,7 +300,10 @@ class UpdateDialog(QDialog):
         )
 
     def closeEvent(self, event):
-        if self._installing:
+        # Downloading: stay open. Restarting to apply the update: close, or Qt 6 cancels the app's quit
+        # and the updater gives up waiting (0.6.0 → 0.6.1 from this popup got stuck that way).
+        from core.update_installer import UPDATE_RESTARTING
+        if self._installing and not QApplication.instance().property(UPDATE_RESTARTING):
             event.ignore()
             return
         super().closeEvent(event)
